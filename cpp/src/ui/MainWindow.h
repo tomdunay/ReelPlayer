@@ -57,6 +57,9 @@ private:
     void refreshMenuStates();
     void showContextMenu(int screenX, int screenY);
     void layoutChildren();
+    void updateVideoTransform();
+    void zoomVideoAt(float factor, POINT screenPt);
+    void resetVideoZoom(bool showFeedback = false);
     void syncOverlays();
 
     // Playback & actions
@@ -141,7 +144,13 @@ private:
     EffectsState _effects;
 
     HWND _hwnd = nullptr;
+    HWND _videoViewport = nullptr;
     HWND _videoHost = nullptr;
+    float _viewZoom = 1.0f;
+    float _panX = 0.0f;
+    float _panY = 0.0f;
+    bool _panningVideo = false;
+    POINT _panLastScreenPt{};
     HMENU _mainMenu = nullptr;
     HMENU _dynTitle = nullptr, _dynChapter = nullptr, _dynSpeed = nullptr;
     HMENU _dynAudioTrack = nullptr, _dynAudioDevice = nullptr, _dynStereo = nullptr;

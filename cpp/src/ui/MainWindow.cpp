@@ -109,6 +109,15 @@ bool MainWindow::create() {
     wc.lpszClassName = L"ReelPlayerMainWindow";
     RegisterClassExW(&wc);
 
+    WNDCLASSEXW vpWc{};
+    vpWc.cbSize = sizeof(vpWc);
+    vpWc.lpfnWndProc = DefWindowProcW;
+    vpWc.hInstance = _hInst;
+    vpWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    vpWc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    vpWc.lpszClassName = L"ReelVideoViewport";
+    RegisterClassExW(&vpWc);
+
     WNDCLASSEXW vwc{};
     vwc.cbSize = sizeof(vwc);
     vwc.style = CS_DBLCLKS;
@@ -202,9 +211,12 @@ bool MainWindow::create() {
         _fileBrowser->setSort(sm, s.fileBrowserSortAsc);
     }
 
-    // Video host child HWND
+    // Clipping viewport + scalable video host child HWND (enables smooth Ctrl+wheel zoom & drag pan)
+    _videoViewport = CreateWindowExW(0, L"ReelVideoViewport", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                     0, 0, 640, 400, _hwnd, nullptr, _hInst, nullptr);
     _videoHost = CreateWindowExW(0, L"ReelVideoHost", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                                 0, 0, 640, 400, _hwnd, nullptr, _hInst, this);
+                                 0, 0, 640, 400, _videoViewport, nullptr, _hInst, this);
     _engine.setHwnd(_videoHost);
 
     // Direct2D children
@@ -591,20 +603,90 @@ void MainWindow::layoutChildren() {
         bool showBar = !(_isFullscreen || _isMiniPlayer);
         placeChild(_dockedBar->hwnd(), browserVisW, menuH + vidH, vidW, std::max(1, barH), showBar);
     }
-    if (_videoHost) {
-        placeChild(_videoHost, browserVisW, menuH, vidW, vidH, true);
+    if (_videoViewport) {
+        placeChild(_videoViewport, browserVisW, menuH, vidW, vidH, true);
     }
     if (_idlePanel) {
         placeChild(_idlePanel->hwnd(), browserVisW, menuH, vidW, vidH, _isIdle);
     }
     if (dwp) EndDeferWindowPos(dwp);
+    updateVideoTransform();
     syncOverlays();
 }
 
+void MainWindow::updateVideoTransform() {
+    if (!_videoViewport || !_videoHost) return;
+    RECT rc{};
+    GetClientRect(_videoViewport, &rc);
+    int vw = std::max<int>(1, rc.right);
+    int vh = std::max<int>(1, rc.bottom);
+    if (_viewZoom <= 1.001f) {
+        _viewZoom = 1.0f;
+        _panX = 0.0f;
+        _panY = 0.0f;
+        SetWindowPos(_videoHost, nullptr, 0, 0, vw, vh, SWP_NOZORDER | SWP_NOACTIVATE);
+        return;
+    }
+    int hostW = std::max<int>(vw, static_cast<int>(std::lround(static_cast<double>(vw) * _viewZoom)));
+    int hostH = std::max<int>(vh, static_cast<int>(std::lround(static_cast<double>(vh) * _viewZoom)));
+    _panX = std::clamp(_panX, static_cast<float>(vw - hostW), 0.0f);
+    _panY = std::clamp(_panY, static_cast<float>(vh - hostH), 0.0f);
+    SetWindowPos(_videoHost, nullptr,
+                 static_cast<int>(std::lround(_panX)),
+                 static_cast<int>(std::lround(_panY)),
+                 hostW, hostH, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void MainWindow::zoomVideoAt(float factor, POINT screenPt) {
+    if (!_videoViewport || !_videoHost || _isIdle) return;
+    RECT rc{};
+    GetClientRect(_videoViewport, &rc);
+    int vw = std::max<int>(1, rc.right);
+    int vh = std::max<int>(1, rc.bottom);
+
+    POINT local = screenPt;
+    ScreenToClient(_videoViewport, &local);
+    float mx = std::clamp(static_cast<float>(local.x), 0.0f, static_cast<float>(vw));
+    float my = std::clamp(static_cast<float>(local.y), 0.0f, static_cast<float>(vh));
+
+    float oldW = static_cast<float>(vw) * _viewZoom;
+    float oldH = static_cast<float>(vh) * _viewZoom;
+    float u = (oldW > 0.0f) ? ((mx - _panX) / oldW) : 0.5f;
+    float v = (oldH > 0.0f) ? ((my - _panY) / oldH) : 0.5f;
+
+    float newZoom = std::clamp(_viewZoom * factor, 1.0f, 8.0f);
+    if (newZoom < 1.03f) newZoom = 1.0f;
+
+    _viewZoom = newZoom;
+    if (newZoom <= 1.001f) {
+        _panX = 0.0f;
+        _panY = 0.0f;
+    } else {
+        _panX = mx - u * (static_cast<float>(vw) * newZoom);
+        _panY = my - v * (static_cast<float>(vh) * newZoom);
+    }
+    updateVideoTransform();
+    int pct = static_cast<int>(std::lround(_viewZoom * 100.0f));
+    showOsd(L"Zoom: " + std::to_wstring(pct) + L"%");
+}
+
+void MainWindow::resetVideoZoom(bool showFeedback) {
+    bool wasZoomed = (_viewZoom > 1.001f);
+    if (_panningVideo) {
+        _panningVideo = false;
+        if (GetCapture() == _videoHost) ReleaseCapture();
+    }
+    _viewZoom = 1.0f;
+    _panX = 0.0f;
+    _panY = 0.0f;
+    updateVideoTransform();
+    if (showFeedback && wasZoomed) showOsd(L"Zoom: 100%");
+}
+
 void MainWindow::syncOverlays() {
-    if (!_hwnd || !_videoHost) return;
+    if (!_hwnd || !_videoViewport) return;
     RECT vr{};
-    GetWindowRect(_videoHost, &vr);
+    GetWindowRect(_videoViewport, &vr);
     if (_overlay) _overlay->syncToRect(vr);
 
     if (_fullscreenBar && (_isFullscreen || _isMiniPlayer) && (_fsBarVisible || _fsBarAlpha > 1.0f)) {
@@ -776,6 +858,7 @@ void MainWindow::openLocations(const std::vector<std::wstring>& locations, bool 
 
 void MainWindow::openItems(const std::vector<MediaItemPtr>& items, bool play, int64_t startMs) {
     if (items.empty()) return;
+    resetVideoZoom(false);
     std::vector<MediaItemPtr> resolved;
     std::vector<MediaItemPtr> toAdd;
     for (const auto& item : items) {
@@ -881,6 +964,7 @@ void MainWindow::togglePlayPause() {
 }
 
 void MainWindow::stopPlayback() {
+    resetVideoZoom(false);
     saveResumePosition();
     _playGeneration++;
     dismissResume();
@@ -1793,6 +1877,12 @@ LRESULT CALLBACK MainWindow::videoHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
 LRESULT MainWindow::handleVideoMsg(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT && _viewZoom > 1.001f && !_isMiniPlayer && !_isIdle) {
+                SetCursor(LoadCursorW(nullptr, _panningVideo ? IDC_SIZEALL : IDC_HAND));
+                return TRUE;
+            }
+            break;
         case WM_LBUTTONDOWN:
             SetFocus(_hwnd);
             if (_isMiniPlayer) {
@@ -1804,10 +1894,27 @@ LRESULT MainWindow::handleVideoMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 GetCursorPos(&_lastMousePt);
                 hideFullscreenBar();
             }
+            if (_viewZoom > 1.001f && !_isIdle) {
+                _panningVideo = true;
+                GetCursorPos(&_panLastScreenPt);
+                SetCapture(_videoHost);
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return 0;
+            }
             if (_settings.current().clickToPause && !_isIdle && _engine.isActive()) {
                 UINT delay = std::min<UINT>(220, std::max<UINT>(120, GetDoubleClickTime() / 2));
                 SetTimer(_hwnd, TimerClickPauseId, delay, nullptr);
             }
+            return 0;
+        case WM_LBUTTONUP:
+            if (_panningVideo) {
+                _panningVideo = false;
+                ReleaseCapture();
+                return 0;
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            _panningVideo = false;
             return 0;
         case WM_LBUTTONDBLCLK:
             KillTimer(_hwnd, TimerClickPauseId);
@@ -1824,6 +1931,20 @@ LRESULT MainWindow::handleVideoMsg(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_MOUSEMOVE:
+            if (_panningVideo) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                int dx = pt.x - _panLastScreenPt.x;
+                int dy = pt.y - _panLastScreenPt.y;
+                _panLastScreenPt = pt;
+                if (dx != 0 || dy != 0) {
+                    _panX += static_cast<float>(dx);
+                    _panY += static_cast<float>(dy);
+                    updateVideoTransform();
+                }
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return 0;
+            }
             if (_isFullscreen || _isMiniPlayer) {
                 POINT pt{};
                 GetCursorPos(&pt);
@@ -1838,8 +1959,13 @@ LRESULT MainWindow::handleVideoMsg(UINT msg, WPARAM wp, LPARAM lp) {
             bool up = delta > 0;
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            if (ctrl) seekRelative(up ? 5000 : -5000);
-            else if (shift) runAction(up ? "Faster" : "Slower");
+            if (ctrl) {
+                if (!_isIdle) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    zoomVideoAt(up ? 1.15f : (1.0f / 1.15f), pt);
+                }
+            } else if (shift) runAction(up ? "Faster" : "Slower");
             else changeVolume(up ? 5 : -5);
             return 0;
         }
@@ -2044,12 +2170,28 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_MOUSEWHEEL: {
+            POINT pt{};
+            GetCursorPos(&pt);
+            if (_videoViewport && !_isIdle) {
+                RECT vr{};
+                GetWindowRect(_videoViewport, &vr);
+                if (PtInRect(&vr, pt)) {
+                    return handleVideoMsg(msg, wp, lp);
+                }
+            }
+            break;
+        }
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             bool ctrl = ((GetKeyState(VK_CONTROL) | GetKeyState(VK_LCONTROL) | GetKeyState(VK_RCONTROL)) & 0x8000) != 0;
             bool alt = ((GetKeyState(VK_MENU) | GetKeyState(VK_LMENU) | GetKeyState(VK_RMENU)) & 0x8000) != 0;
             bool shift = ((GetKeyState(VK_SHIFT) | GetKeyState(VK_LSHIFT) | GetKeyState(VK_RSHIFT)) & 0x8000) != 0;
             bool win = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
+            if (ctrl && !alt && !shift && !win && (wp == '0' || wp == VK_NUMPAD0)) {
+                resetVideoZoom(true);
+                return 0;
+            }
             if (auto g = HotkeyMap::gestureFromVk(static_cast<UINT>(wp), ctrl, alt, shift, win)) {
                 if (auto act = _hotkeys.resolve(*g)) {
                     runAction(*act);
