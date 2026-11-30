@@ -15,7 +15,14 @@ public:
 
     struct Entry {
         int64_t positionMs = 0;
+        int64_t lengthMs = 0;
         int64_t savedEpochSec = 0;
+        bool watched = false;
+    };
+
+    struct WatchProgress {
+        float fraction = 0.0f; // 0.0 .. 1.0
+        bool watched = false;
     };
 
     explicit ResumeStore(const std::wstring& directory = {});
@@ -25,6 +32,7 @@ public:
     }
 
     std::optional<int64_t> get(const std::wstring& location) const;
+    std::optional<WatchProgress> progressFor(const std::wstring& location) const;
     void update(const std::wstring& location, int64_t positionMs, int64_t lengthMs);
     void forget(const std::wstring& location);
     bool save() const;

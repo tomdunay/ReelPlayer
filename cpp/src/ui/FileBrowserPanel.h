@@ -17,7 +17,9 @@ struct FileBrowserCallbacks {
     std::function<void(const std::wstring&)> onBeforeDelete;
     std::function<void(const std::wstring&)> onFileDeleted;
     std::function<void(const std::wstring&, const std::wstring&)> onFileMoved; // (oldPath, newPath)
+    std::function<void(const std::wstring&, const std::wstring&)> onFileRenamed; // (oldPath, newPath)
     std::function<void(const std::vector<std::wstring>&)> onRecentMoveDirsChanged;
+    std::function<std::optional<float>(const std::wstring&)> onQueryProgress; // nullopt=unseen, <1=in-progress, >=1=watched
     std::function<void(const std::wstring&)> onDirectoryChanged;
     std::function<void(int)> onWidthChanged; // new width in DIPs
     std::function<void(FileSortMode, bool)> onSortChanged;
@@ -46,6 +48,8 @@ public:
     void setActiveFile(const std::wstring& path);
     void openDirectory(const std::wstring& dir);
     void refresh();
+    void focusSearch();
+    void refreshVisuals() { redraw(); }
     const std::wstring& currentDirectory() const { return _currentDir; }
 
 private:
@@ -98,9 +102,14 @@ private:
 
     void toggleFolder(Node* node);
     void deleteNode(Node* node, bool confirm = true);
+    void renameNode(Node* node);
     void moveNodeToDirectory(Node* node, const std::wstring& destDir);
     void rememberMoveDirectory(const std::wstring& dir);
     Node* findDirNode(Node* cur, const std::wstring& normPath);
+    void setFilterVisible(bool visible, bool focusEdit = false);
+    void layoutFilterEdit();
+    bool nodeMatchesFilter(const Node* node) const;
+    float listTop() const;
     void navigateUp();
     void browseForFolder();
     void showSortMenu(int screenX, int screenY);
@@ -154,6 +163,18 @@ private:
     std::wstring _activeFile;
     std::vector<std::wstring> _recentMoveDirs;
     uint64_t _driveLabelGen = 0;
+
+    // Inline filter / search bar state
+    bool _filterVisible = false;
+    HWND _filterEdit = nullptr;
+    HFONT _filterFont = nullptr;
+    HBRUSH _filterBgBrush = nullptr;
+    WNDPROC _origFilterProc = nullptr;
+    std::wstring _filterText;
+    std::wstring _filterLower;
+    D2D1_RECT_F _filterClearRc{};
+    bool _hoverFilterClear = false;
+    int _filterMatchCount = 0;
     Node* _currentDirNode = nullptr;
     Node* _pendingScrollNode = nullptr;
     std::unique_ptr<Node> _root;

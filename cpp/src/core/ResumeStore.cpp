@@ -32,6 +32,10 @@ ResumeStore::ResumeStore(const std::wstring& directory) {
             Entry e;
             if (v.contains("PositionMs") && v["PositionMs"].is_number_integer())
                 e.positionMs = v["PositionMs"].get<int64_t>();
+            if (v.contains("LengthMs") && v["LengthMs"].is_number_integer())
+                e.lengthMs = v["LengthMs"].get<int64_t>();
+            if (v.contains("Watched") && v["Watched"].is_boolean())
+                e.watched = v["Watched"].get<bool>();
             if (v.contains("SavedEpochSec") && v["SavedEpochSec"].is_number_integer())
                 e.savedEpochSec = v["SavedEpochSec"].get<int64_t>();
             else
@@ -47,13 +51,36 @@ ResumeStore::ResumeStore(const std::wstring& directory) {
 std::optional<int64_t> ResumeStore::get(const std::wstring& location) const {
     auto it = _entries.find(toLower(location));
     if (it == _entries.end()) return std::nullopt;
-    return it->second.second.positionMs;
+    const auto& e = it->second.second;
+    if (e.watched || e.positionMs <= 0) return std::nullopt;
+    return e.positionMs;
+}
+
+std::optional<ResumeStore::WatchProgress> ResumeStore::progressFor(const std::wstring& location) const {
+    auto it = _entries.find(toLower(location));
+    if (it == _entries.end()) return std::nullopt;
+    const auto& e = it->second.second;
+    if (e.watched) return WatchProgress{ 1.0f, true };
+    if (e.positionMs > 0 && e.lengthMs > 0) {
+        float frac = std::clamp(static_cast<float>(e.positionMs) / static_cast<float>(e.lengthMs), 0.01f, 0.99f);
+        return WatchProgress{ frac, false };
+    }
+    if (e.positionMs > 0) {
+        // Legacy resume.json entry without LengthMs: indicate started
+        return WatchProgress{ 0.35f, false };
+    }
+    return std::nullopt;
 }
 
 void ResumeStore::update(const std::wstring& location, int64_t positionMs, int64_t lengthMs) {
     std::wstring key = toLower(location);
+    bool completed = (lengthMs > 0) &&
+                     (positionMs >= lengthMs - EndMarginMs ||
+                      (lengthMs >= 10000 && positionMs >= (lengthMs * 92) / 100));
     if (isResumable(positionMs, lengthMs)) {
-        _entries[key] = { location, Entry{ positionMs, utcNowSec() } };
+        _entries[key] = { location, Entry{ positionMs, lengthMs, utcNowSec(), false } };
+    } else if (completed) {
+        _entries[key] = { location, Entry{ 0, lengthMs, utcNowSec(), true } };
     } else {
         _entries.erase(key);
     }
@@ -80,6 +107,8 @@ bool ResumeStore::save() const {
         for (const auto& [k, pair] : _entries) {
             j[toUtf8(pair.first)] = {
                 { "PositionMs", pair.second.positionMs },
+                { "LengthMs", pair.second.lengthMs },
+                { "Watched", pair.second.watched },
                 { "SavedEpochSec", pair.second.savedEpochSec }
             };
         }

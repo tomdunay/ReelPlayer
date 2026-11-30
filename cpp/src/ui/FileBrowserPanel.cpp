@@ -2,6 +2,7 @@
 #include "core/MediaFiles.h"
 #include "core/StrUtil.h"
 #include "ui/Dialogs.h"
+#include <commctrl.h>
 #include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -27,15 +28,19 @@ constexpr int BTN_BROWSE  = 2;
 constexpr int BTN_SORT    = 3;
 constexpr int BTN_REFRESH = 4;
 constexpr int BTN_CLOSE   = 5;
+constexpr int BTN_SEARCH  = 6;
 
+constexpr UINT IDC_FILTER_EDIT      = 901;
 constexpr UINT CTX_PLAY             = 601;
 constexpr UINT CTX_DELETE           = 602;
 constexpr UINT CTX_OPENROOT         = 603;
 constexpr UINT CTX_REVEAL           = 604;
 constexpr UINT CTX_MOVE_CHOOSE      = 605;
+constexpr UINT CTX_RENAME           = 606;
 constexpr UINT CTX_MOVE_RECENT_BASE = 620;
 
 constexpr float kHeaderH = 48.0f;
+constexpr float kFilterH = 34.0f;
 constexpr float kRowH    = 32.0f;
 constexpr float kIndent  = 18.0f;
 
@@ -117,7 +122,18 @@ FileBrowserPanel::FileBrowserPanel(D2DContext& ctx) : _ctx(ctx) {}
 FileBrowserPanel::~FileBrowserPanel() {
     if (_hwnd && _animTimerActive) KillTimer(_hwnd, TimerAnimId);
     releaseTarget();
+    if (_filterBgBrush) { DeleteObject(_filterBgBrush); _filterBgBrush = nullptr; }
+    if (_filterFont) { DeleteObject(_filterFont); _filterFont = nullptr; }
     if (_hwnd) DestroyWindow(_hwnd);
+}
+
+static LRESULT CALLBACK filterEditSubProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* orig = reinterpret_cast<WNDPROC>(GetPropW(hwnd, L"ReelOrigProc"));
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        SendMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_FILTER_EDIT, 0x7FFF), reinterpret_cast<LPARAM>(hwnd));
+        return 0;
+    }
+    return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 bool FileBrowserPanel::create(HWND parent, HINSTANCE hInst) {
@@ -137,13 +153,33 @@ bool FileBrowserPanel::create(HWND parent, HINSTANCE hInst) {
         registered = true;
     }
 
-    _hwnd = CreateWindowExW(0, cls, L"", WS_CHILD | WS_CLIPSIBLINGS,
+    _hwnd = CreateWindowExW(0, cls, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                             0, 0, 280, 500, parent, nullptr, hInst, this);
+    if (_hwnd) {
+        _filterEdit = CreateWindowExW(0, L"EDIT", L"",
+                                      WS_CHILD | ES_AUTOHSCROLL,
+                                      12, 54, 200, 22, _hwnd,
+                                      reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_FILTER_EDIT)), hInst, nullptr);
+        if (_filterEdit) {
+            float scale = panelDpiScale(_hwnd);
+            _filterFont = CreateFontW(-static_cast<int>(std::lround(12.5f * scale)), 0, 0, 0, FW_NORMAL,
+                                      FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                      CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            if (_filterFont) SendMessageW(_filterEdit, WM_SETFONT, reinterpret_cast<WPARAM>(_filterFont), FALSE);
+            SendMessageW(_filterEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Filter videos..."));
+            _origFilterProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(_filterEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&filterEditSubProc)));
+            SetPropW(_filterEdit, L"ReelOrigProc", reinterpret_cast<HANDLE>(_origFilterProc));
+        }
+        _filterBgBrush = CreateSolidBrush(_dark ? RGB(0x1E, 0x1E, 0x28) : RGB(0xFF, 0xFF, 0xFF));
+    }
     return _hwnd != nullptr;
 }
 
 void FileBrowserPanel::setDarkTheme(bool dark) {
     _dark = dark;
+    if (_filterBgBrush) DeleteObject(_filterBgBrush);
+    _filterBgBrush = CreateSolidBrush(_dark ? RGB(0x1E, 0x1E, 0x28) : RGB(0xFF, 0xFF, 0xFF));
+    if (_filterEdit) InvalidateRect(_filterEdit, nullptr, TRUE);
     redraw();
 }
 
@@ -531,21 +567,91 @@ void FileBrowserPanel::browseForFolder() {
     }
 }
 
+float FileBrowserPanel::listTop() const {
+    return _filterVisible ? (kHeaderH + kFilterH) : kHeaderH;
+}
+
+void FileBrowserPanel::focusSearch() {
+    setFilterVisible(true, true);
+}
+
+void FileBrowserPanel::setFilterVisible(bool visible, bool focusEdit) {
+    if (_filterVisible != visible) {
+        _filterVisible = visible;
+        if (!visible) {
+            _filterText.clear();
+            _filterLower.clear();
+            if (_filterEdit) {
+                SetWindowTextW(_filterEdit, L"");
+                ShowWindow(_filterEdit, SW_HIDE);
+            }
+            rebuildFlatRows();
+            clampScroll();
+        } else {
+            layoutFilterEdit();
+            if (_filterEdit) ShowWindow(_filterEdit, SW_SHOW);
+        }
+        redraw();
+    }
+    if (visible && focusEdit && _filterEdit) {
+        SetFocus(_filterEdit);
+        SendMessageW(_filterEdit, EM_SETSEL, 0, -1);
+    }
+}
+
+void FileBrowserPanel::layoutFilterEdit() {
+    if (!_filterEdit || !_hwnd) return;
+    RECT rc{};
+    GetClientRect(_hwnd, &rc);
+    float scale = panelDpiScale(_hwnd);
+    float innerW = std::max(40.0f, static_cast<float>(rc.right - rc.left) / scale - static_cast<float>(SplitterDip));
+    float left = 30.0f;
+    float right = std::max(left + 20.0f, innerW - (_filterText.empty() ? 16.0f : 34.0f));
+    float top = kHeaderH + 8.0f;
+    float height = 18.0f;
+    MoveWindow(_filterEdit,
+               static_cast<int>(std::lround(left * scale)),
+               static_cast<int>(std::lround(top * scale)),
+               std::max(10, static_cast<int>(std::lround((right - left) * scale))),
+               std::max(14, static_cast<int>(std::lround(height * scale))),
+               TRUE);
+    _filterClearRc = D2D1::RectF(innerW - 30.0f, kHeaderH + 6.0f, innerW - 10.0f, kHeaderH + kFilterH - 6.0f);
+}
+
+bool FileBrowserPanel::nodeMatchesFilter(const Node* node) const {
+    if (!node || _filterLower.empty()) return true;
+    if (!node->isDir) {
+        return toLower(node->name).find(_filterLower) != std::wstring::npos;
+    }
+    for (const auto& ch : node->children) {
+        if (nodeMatchesFilter(ch.get())) return true;
+    }
+    return false;
+}
+
 void FileBrowserPanel::flattenChildren(Node* parent, int depth, float scaleAlpha, float& y) {
+    const bool filtering = !_filterLower.empty();
     for (auto& ch : parent->children) {
+        if (filtering && !nodeMatchesFilter(ch.get())) continue;
         float h = kRowH * scaleAlpha;
         if (h >= 0.5f) {
             _rows.push_back(FlatRow{ ch.get(), depth, y, h, scaleAlpha });
+            if (filtering && !ch->isDir) ++_filterMatchCount;
             y += h;
         }
-        if (ch->isDir && ch->expandAnim > 0.005f && !ch->children.empty()) {
-            flattenChildren(ch.get(), depth + 1, scaleAlpha * ch->expandAnim, y);
+        if (ch->isDir && !ch->children.empty()) {
+            if (filtering) {
+                flattenChildren(ch.get(), depth + 1, scaleAlpha, y);
+            } else if (ch->expandAnim > 0.005f) {
+                flattenChildren(ch.get(), depth + 1, scaleAlpha * ch->expandAnim, y);
+            }
         }
     }
 }
 
 void FileBrowserPanel::rebuildFlatRows() {
     _rows.clear();
+    _filterMatchCount = 0;
     float y = 6.0f;
     if (_root) flattenChildren(_root.get(), 0, 1.0f, y);
     _totalContentH = y + 8.0f;
@@ -611,6 +717,62 @@ void FileBrowserPanel::deleteNode(Node* node, bool confirm) {
         MessageBoxW(_parent ? _parent : _hwnd,
                     L"Could not delete the file. It may be in use by another program.",
                     L"Delete Video File", MB_OK | MB_ICONERROR);
+    }
+}
+
+void FileBrowserPanel::renameNode(Node* node) {
+    if (!node || node->isDir) return;
+    HWND owner = _parent ? _parent : _hwnd;
+    std::wstring oldPath = node->path;
+    std::wstring oldName = node->name;
+
+    auto newNameOpt = Dialogs::promptText(owner, L"Rename Video File", L"New file name:", oldName, true);
+    if (!newNameOpt) return;
+    std::wstring newName = *newNameOpt;
+    if (newName.empty() || newName == oldName) return;
+
+    // Validate filename characters
+    for (wchar_t c : newName) {
+        if (wcschr(L"<>:\"/\\|?*", c) != nullptr) {
+            MessageBoxW(owner,
+                        L"File names cannot contain any of the following characters: \\ / : * ? \" < > |",
+                        L"Rename Video File", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
+
+    fs::path oldFs(oldPath);
+    fs::path newFs = oldFs.parent_path() / newName;
+    std::wstring newPath = newFs.wstring();
+    std::error_code ec;
+    if (_wcsicmp(oldPath.c_str(), newPath.c_str()) != 0 && fs::exists(newFs, ec)) {
+        MessageBoxW(owner,
+                    L"A file with that name already exists in this folder.",
+                    L"Rename Video File", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    if (_cb.onBeforeDelete) _cb.onBeforeDelete(oldPath);
+
+    bool ok = MoveFileW(oldPath.c_str(), newPath.c_str()) != 0;
+    if (!ok) {
+        Sleep(150);
+        ok = MoveFileW(oldPath.c_str(), newPath.c_str()) != 0;
+    }
+    if (ok) {
+        node->name = newName;
+        node->path = newPath;
+        node->extBadge = makeExtBadge(newName);
+        if (_wcsicmp(_activeFile.c_str(), oldPath.c_str()) == 0) _activeFile = newPath;
+        if (node->parent) sortNodeRecursive(node->parent);
+        rebuildFlatRows();
+        clampScroll();
+        redraw();
+        if (_cb.onFileRenamed) _cb.onFileRenamed(oldPath, newPath);
+    } else {
+        MessageBoxW(owner,
+                    L"Could not rename the file. It may be in use by another program.",
+                    L"Rename Video File", MB_OK | MB_ICONERROR);
     }
 }
 
@@ -772,6 +934,7 @@ void FileBrowserPanel::showContextMenu(Node* node, int screenX, int screenY) {
     } else {
         AppendMenuW(menu, MF_STRING, CTX_PLAY, L"Play Video");
         AppendMenuW(menu, MF_STRING, CTX_REVEAL, L"Show in File Explorer");
+        AppendMenuW(menu, MF_STRING, CTX_RENAME, L"Rename...\tF2");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
         HMENU moveMenu = CreatePopupMenu();
@@ -803,6 +966,8 @@ void FileBrowserPanel::showContextMenu(Node* node, int screenX, int screenY) {
     } else if (cmd == CTX_REVEAL) {
         std::wstring arg = L"/select,\"" + node->path + L"\"";
         ShellExecuteW(_hwnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+    } else if (cmd == CTX_RENAME && !node->isDir) {
+        renameNode(node);
     } else if (cmd == CTX_MOVE_CHOOSE && !node->isDir) {
         std::wstring initDir = fs::path(node->path).parent_path().wstring();
         if (initDir.empty()) initDir = _currentDir;
@@ -830,13 +995,15 @@ void FileBrowserPanel::computeHeaderLayout(float innerW) {
     push(BTN_CLOSE,   L"\uE711", L"Close");
     push(BTN_REFRESH, L"\uE72C", L"Refresh");
     push(BTN_SORT,    L"\uE8CB", L"Sort");
+    push(BTN_SEARCH,  L"\uE721", L"Filter (Ctrl+F)");
     push(BTN_BROWSE,  L"\uE8B7", L"Open Folder");
     push(BTN_UP,      L"\uE74A", L"Up");
 }
 
 int FileBrowserPanel::hitTestRow(float y) const {
-    if (y < kHeaderH) return -1;
-    float cy = (y - kHeaderH) + _scrollY;
+    float lt = listTop();
+    if (y < lt) return -1;
+    float cy = (y - lt) + _scrollY;
     for (int i = 0; i < static_cast<int>(_rows.size()); ++i) {
         if (cy >= _rows[i].y && cy < _rows[i].y + _rows[i].height) return i;
     }
@@ -844,7 +1011,7 @@ int FileBrowserPanel::hitTestRow(float y) const {
 }
 
 D2D1_RECT_F FileBrowserPanel::deleteBtnRectForRow(const FlatRow& row, float innerW) const {
-    float top = kHeaderH + row.y - _scrollY;
+    float top = listTop() + row.y - _scrollY;
     float cy = top + row.height * 0.5f;
     return D2D1::RectF(innerW - 32.0f, cy - 11.0f, innerW - 10.0f, cy + 11.0f);
 }
@@ -908,8 +1075,9 @@ void FileBrowserPanel::paint() {
     if (w < 20.0f || h < 20.0f) return;
 
     float innerW = std::max(20.0f, w - static_cast<float>(SplitterDip));
+    float lt = listTop();
     _lastInnerW = innerW;
-    _lastViewH = std::max(1.0f, h - kHeaderH);
+    _lastViewH = std::max(1.0f, h - lt);
     if (_pendingScrollNode) {
         Node* target = _pendingScrollNode;
         _pendingScrollNode = nullptr;
@@ -917,6 +1085,7 @@ void FileBrowserPanel::paint() {
     }
     clampScroll();
     computeHeaderLayout(innerW);
+    if (_filterVisible) layoutFilterEdit();
 
     _rt->BeginDraw();
 
@@ -953,7 +1122,9 @@ void FileBrowserPanel::paint() {
         }
     }
     std::wstring sub;
-    if (_currentDir.empty()) sub = L"Select a drive or folder";
+    if (!_filterLower.empty()) {
+        sub = std::to_wstring(_filterMatchCount) + (_filterMatchCount == 1 ? L" matching video" : L" matching videos");
+    } else if (_currentDir.empty()) sub = L"Select a drive or folder";
     else {
         sub = std::to_wstring(vidCount) + (vidCount == 1 ? L" video" : L" videos");
         if (dirCount > 0) sub += L"  \u00B7  " + std::to_wstring(dirCount) + (dirCount == 1 ? L" folder" : L" folders");
@@ -977,31 +1148,62 @@ void FileBrowserPanel::paint() {
     for (int i = 0; i < static_cast<int>(_headerBtns.size()); ++i) {
         const auto& b = _headerBtns[i];
         bool hov = (i == _hoverHeaderBtn);
-        if (hov) {
-            br->SetColor(_dark ? rgba(0xFFFFFF, 0.12f) : rgba(0x000000, 0.08f));
+        bool activeBtn = (b.id == BTN_SEARCH && _filterVisible);
+        if (hov || activeBtn) {
+            br->SetColor(activeBtn ? rgba(0x14B8A6, hov ? 0.24f : 0.14f)
+                                   : (_dark ? rgba(0xFFFFFF, 0.12f) : rgba(0x000000, 0.08f)));
             _rt->FillRoundedRectangle(D2D1::RoundedRect(b.rc, 5.0f, 5.0f), br);
         }
-        br->SetColor(hov ? fgCol : mutedCol);
+        br->SetColor(activeBtn ? tealBright : (hov ? fgCol : mutedCol));
         _rt->DrawText(b.glyph, 1, _ctx.fontIconSmall, b.rc, br);
     }
 
+    // 1b. Inline Filter / Search Bar (when visible)
+    if (_filterVisible) {
+        br->SetColor(hdrCol);
+        _rt->FillRectangle(D2D1::RectF(0, kHeaderH, innerW, lt), br);
+        br->SetColor(hairline);
+        _rt->DrawLine(D2D1::Point2F(0, lt - 0.5f), D2D1::Point2F(innerW, lt - 0.5f), br, 1.0f);
+
+        D2D1_RECT_F box = D2D1::RectF(8.0f, kHeaderH + 4.0f, innerW - 8.0f, lt - 4.0f);
+        br->SetColor(_dark ? rgba(0x1E1E28) : rgba(0xFFFFFF));
+        _rt->FillRoundedRectangle(D2D1::RoundedRect(box, 6.0f, 6.0f), br);
+        br->SetColor(_filterLower.empty() ? hairline : rgba(0x14B8A6, 0.55f));
+        _rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 6.0f, 6.0f), br, 1.0f);
+
+        // Search icon inside pill
+        br->SetColor(_filterLower.empty() ? mutedCol : tealBright);
+        _rt->DrawText(L"\uE721", 1, _ctx.fontIconSmall,
+                      D2D1::RectF(10.0f, kHeaderH + 4.0f, 28.0f, lt - 4.0f), br);
+
+        // Clear button when filter has text
+        if (!_filterText.empty()) {
+            if (_hoverFilterClear) {
+                br->SetColor(_dark ? rgba(0xFFFFFF, 0.12f) : rgba(0x000000, 0.08f));
+                _rt->FillRoundedRectangle(D2D1::RoundedRect(_filterClearRc, 4.0f, 4.0f), br);
+            }
+            br->SetColor(_hoverFilterClear ? fgCol : mutedCol);
+            _rt->DrawText(L"\uE711", 1, _ctx.fontIconSmall, _filterClearRc, br);
+        }
+    }
+
     // 2. Scrollable Tree Viewport
-    _rt->PushAxisAlignedClip(D2D1::RectF(0, kHeaderH, innerW, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    _rt->PushAxisAlignedClip(D2D1::RectF(0, lt, innerW, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     if (_rows.empty()) {
         br->SetColor(mutedCol);
         _ctx.fontUi->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        const wchar_t* emptyMsg = L"No video files in this folder";
+        const wchar_t* emptyMsg = !_filterLower.empty() ? L"No matching videos" : L"No video files in this folder";
         _rt->DrawText(emptyMsg, static_cast<UINT32>(wcslen(emptyMsg)), _ctx.fontUi,
-                      D2D1::RectF(16.0f, kHeaderH + 40.0f, innerW - 16.0f, kHeaderH + 72.0f), br);
+                      D2D1::RectF(16.0f, lt + 40.0f, innerW - 16.0f, lt + 72.0f), br);
         _ctx.fontUi->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     }
 
     for (int i = 0; i < static_cast<int>(_rows.size()); ++i) {
         const auto& row = _rows[i];
-        float top = kHeaderH + row.y - _scrollY;
+        float top = lt + row.y - _scrollY;
         float bot = top + row.height;
-        if (bot < kHeaderH || top > h) continue;
+        if (bot < lt || top > h) continue;
 
         Node* n = row.node;
         float a = row.alpha;
@@ -1049,6 +1251,30 @@ void FileBrowserPanel::paint() {
             _rt->PopAxisAlignedClip();
         } else {
             drawVideoIcon(br, x + 12.0f, cy - 7.2f, isPlaying, a);
+            // Subtle watched checkmark or in-progress bar from ResumeStore
+            if (_cb.onQueryProgress) {
+                if (auto prog = _cb.onQueryProgress(n->path)) {
+                    if (*prog >= 0.999f) {
+                        // Crisp teal watched badge on bottom-right of video icon
+                        float bx = x + 26.5f, by = cy + 4.5f;
+                        br->SetColor(bgCol);
+                        _rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 4.2f, 4.2f), br);
+                        br->SetColor(rgba(0x14B8A6, a));
+                        _rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 3.3f, 3.3f), br);
+                        br->SetColor(rgba(0x0B0E11, a));
+                        _rt->DrawLine(D2D1::Point2F(bx - 1.6f, by + 0.1f), D2D1::Point2F(bx - 0.3f, by + 1.4f), br, 1.2f);
+                        _rt->DrawLine(D2D1::Point2F(bx - 0.3f, by + 1.4f), D2D1::Point2F(bx + 1.8f, by - 1.2f), br, 1.2f);
+                    } else if (*prog > 0.005f) {
+                        // Discreet 2px teal progress bar directly under the video icon
+                        float px0 = x + 12.0f, px1 = x + 28.0f, py0 = bot - 4.0f, py1 = bot - 2.0f;
+                        br->SetColor(_dark ? rgba(0xFFFFFF, 0.16f * a) : rgba(0x000000, 0.14f * a));
+                        _rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px0, py0, px1, py1), 1.0f, 1.0f), br);
+                        float fillW = std::max(2.0f, (px1 - px0) * std::clamp(*prog, 0.0f, 1.0f));
+                        br->SetColor(rgba(0x14B8A6, a));
+                        _rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px0, py0, px0 + fillW, py1), 1.0f, 1.0f), br);
+                    }
+                }
+            }
             float textX = x + 34.0f;
             float rightPad = innerW - 12.0f;
 
@@ -1098,7 +1324,7 @@ void FileBrowserPanel::paint() {
     if (_totalContentH > _lastViewH + 1.0f) {
         float thumbH = std::max(28.0f, (_lastViewH / _totalContentH) * _lastViewH);
         float maxScroll = _totalContentH - _lastViewH;
-        float thumbY = kHeaderH + (_scrollY / maxScroll) * (_lastViewH - thumbH);
+        float thumbY = lt + (_scrollY / maxScroll) * (_lastViewH - thumbH);
         float sbW = (_draggingScroll || (_mouseInside && _mouseX >= innerW - 10.0f && _mouseX < innerW)) ? 6.0f : 3.5f;
         br->SetColor(_dark ? rgba(0xFFFFFF, _draggingScroll ? 0.40f : 0.22f) : rgba(0x000000, 0.25f));
         _rt->FillRoundedRectangle(D2D1::RoundedRect(
@@ -1165,8 +1391,42 @@ LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
             if (_rt) {
                 _rt->Resize(D2D1::SizeU(std::max<UINT>(1, LOWORD(lp)), std::max<UINT>(1, HIWORD(lp))));
             }
+            if (_filterVisible) layoutFilterEdit();
             redraw();
             return 0;
+        case WM_CTLCOLOREDIT:
+            if (reinterpret_cast<HWND>(lp) == _filterEdit) {
+                HDC hdc = reinterpret_cast<HDC>(wp);
+                SetTextColor(hdc, _dark ? RGB(0xF4, 0xF4, 0xF6) : RGB(0x18, 0x18, 0x1B));
+                SetBkColor(hdc, _dark ? RGB(0x1E, 0x1E, 0x28) : RGB(0xFF, 0xFF, 0xFF));
+                return reinterpret_cast<LRESULT>(_filterBgBrush);
+            }
+            break;
+        case WM_COMMAND:
+            if (LOWORD(wp) == IDC_FILTER_EDIT) {
+                if (HIWORD(wp) == 0x7FFF) { // Escape pressed in filter edit
+                    setFilterVisible(false);
+                    if (_parent) SetFocus(_parent);
+                    return 0;
+                }
+                if (HIWORD(wp) == EN_CHANGE && _filterEdit) {
+                    wchar_t buf[256] = {};
+                    GetWindowTextW(_filterEdit, buf, 256);
+                    std::wstring next(buf);
+                    if (next != _filterText) {
+                        bool hadText = !_filterText.empty();
+                        _filterText = std::move(next);
+                        _filterLower = toLower(_filterText);
+                        if (hadText != !_filterText.empty()) layoutFilterEdit();
+                        _scrollY = _targetScrollY = 0.0f;
+                        rebuildFlatRows();
+                        clampScroll();
+                        redraw();
+                    }
+                    return 0;
+                }
+            }
+            break;
         case WM_TIMER:
             if (wp == TimerAnimId) { tickAnimations(); return 0; }
             break;
@@ -1250,7 +1510,12 @@ LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 SetCapture(_hwnd);
                 return 0;
             }
-            if (y >= kHeaderH && x >= _lastInnerW - 10.0f && _totalContentH > _lastViewH) {
+            if (_filterVisible && !_filterText.empty() && ptInRect(_filterClearRc, x, y)) {
+                if (_filterEdit) SetWindowTextW(_filterEdit, L"");
+                if (_filterEdit) SetFocus(_filterEdit);
+                return 0;
+            }
+            if (y >= listTop() && x >= _lastInnerW - 10.0f && _totalContentH > _lastViewH) {
                 _draggingScroll = true;
                 _scrollDragStartY = y;
                 _scrollDragStartOffset = _scrollY;
@@ -1262,6 +1527,7 @@ LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                     if (ptInRect(b.rc, x, y)) {
                         if (b.id == BTN_UP) navigateUp();
                         else if (b.id == BTN_BROWSE) browseForFolder();
+                        else if (b.id == BTN_SEARCH) setFilterVisible(!_filterVisible, true);
                         else if (b.id == BTN_SORT) {
                             POINT pt{ static_cast<LONG>(std::lround(b.rc.left * scale)),
                                       static_cast<LONG>(std::lround(b.rc.bottom * scale)) };
@@ -1341,6 +1607,14 @@ LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
             if (wp == VK_DELETE && _selectedNode && !_selectedNode->isDir) {
                 deleteNode(_selectedNode);
+                return 0;
+            }
+            if (wp == VK_F2 && _selectedNode && !_selectedNode->isDir) {
+                renameNode(_selectedNode);
+                return 0;
+            }
+            if (wp == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                focusSearch();
                 return 0;
             }
             break;

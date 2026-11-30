@@ -43,6 +43,7 @@ const std::vector<HotkeyAction>& HotkeyActions::all() {
         { "AudioDelayDown", "Audio delay -50 ms", { "J" } },
         { "AudioDelayUp", "Audio delay +50 ms", { "K" } },
         { "Snapshot", "Take snapshot", { "Shift+S" } },
+        { "CopyFrame", "Copy frame to clipboard", { "Ctrl+Shift+C" } },
         { "RotateVideo", "Rotate video 90° clockwise", { "Ctrl+R" } },
         { "ShowTime", "Show time", { "T" } },
         { "CycleLoop", "Cycle loop mode", { "L" } },

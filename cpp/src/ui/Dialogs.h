@@ -41,6 +41,8 @@ public:
     static std::optional<MediaItemPtr> showOpenDisc(HWND owner);
     static std::optional<MediaItemPtr> showOpenCapture(HWND owner);
     static std::optional<int64_t> showJumpToTime(HWND owner, int64_t curMs, int64_t lenMs);
+    static std::optional<std::wstring> promptText(HWND owner, const std::wstring& title, const std::wstring& label,
+                                                  const std::wstring& initialText, bool selectStem = false);
 
     static void showEffects(HWND owner, EffectsState& state,
                             std::function<void()> onEqChanged,

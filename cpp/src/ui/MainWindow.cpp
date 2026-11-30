@@ -8,6 +8,7 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 
 namespace fs = std::filesystem;
@@ -27,7 +28,7 @@ enum CmdId : UINT {
     ID_OPEN_FILE = 1001, ID_OPEN_MULTI, ID_OPEN_FOLDER, ID_OPEN_DISC, ID_OPEN_NETWORK, ID_OPEN_CAPTURE, ID_SAVE_PLAYLIST, ID_QUIT,
     ID_SEEK_FWD10, ID_SEEK_BACK10, ID_JUMP_TIME, ID_RECORD, ID_AB_LOOP, ID_EXPORT_AB, ID_PLAY_PAUSE, ID_STOP, ID_PREV, ID_NEXT, ID_NEXT_FRAME, ID_PREV_FRAME,
     ID_VOL_UP, ID_VOL_DOWN, ID_MUTE,
-    ID_FULLSCREEN, ID_MINI_PLAYER, ID_FIT_WINDOW, ID_FILE_BROWSER, ID_ALWAYS_ON_TOP, ID_ROTATE, ID_SNAPSHOT,
+    ID_FULLSCREEN, ID_MINI_PLAYER, ID_FIT_WINDOW, ID_FILE_BROWSER, ID_ALWAYS_ON_TOP, ID_ROTATE, ID_SNAPSHOT, ID_COPY_FRAME,
     ID_ADD_SUB, ID_SUB_DELAY_DOWN, ID_SUB_DELAY_UP, ID_SUB_SIZE_UP, ID_SUB_SIZE_DOWN, ID_SUB_APPEARANCE,
     ID_EFFECTS, ID_SYNC, ID_MEDIA_INFO, ID_CODEC_INFO, ID_MESSAGES, ID_PREFERENCES,
     ID_TOGGLE_PLAYLIST, ID_MINIMAL, ID_TOGGLE_STATUSBAR,
@@ -186,7 +187,22 @@ bool MainWindow::create() {
             if (destName.empty()) destName = np.parent_path().wstring();
             showOsd(L"Moved " + np.filename().wstring() + L" to " + destName);
         },
+        [this](const std::wstring& oldPath, const std::wstring& newPath) {
+            if (auto cur = _playlist.current(); cur && cur->isFile() && _wcsicmp(cur->location.c_str(), oldPath.c_str()) == 0) {
+                cur->location = newPath;
+                cur->title = fs::path(newPath).filename().wstring();
+                _title = cur->title;
+                updateWindowTitle();
+            }
+            showOsd(L"Renamed to " + fs::path(newPath).filename().wstring());
+        },
         nullptr,
+        [this](const std::wstring& path) -> std::optional<float> {
+            if (auto p = _resume.progressFor(path)) {
+                return p->watched ? 1.0f : p->fraction;
+            }
+            return std::nullopt;
+        },
         [this](const std::wstring& dir) {
             _settings.current().fileBrowserDir = dir;
         },
@@ -385,6 +401,7 @@ void MainWindow::buildMenus() {
     addSep(mVideo);
     addItem(mVideo, ID_ROTATE, L"&Rotate 90°\tCtrl+R");
     addItem(mVideo, ID_SNAPSHOT, L"Take &Snapshot\tShift+S");
+    addItem(mVideo, ID_COPY_FRAME, L"Copy &Frame to Clipboard\tCtrl+Shift+C");
 
     HMENU mSub = addSub(_mainMenu, L"Subti&tle");
     addItem(mSub, ID_ADD_SUB, L"&Add Subtitle File...");
@@ -502,7 +519,7 @@ void MainWindow::refreshMenuStates() {
     chk(ID_MUTE, _muted);
 
     en(ID_EXPORT_AB, _abStartMs.has_value() && _abEndMs.has_value());
-    for (UINT id : { ID_RECORD, ID_SNAPSHOT, ID_NEXT_FRAME, ID_PREV_FRAME, ID_JUMP_TIME, ID_SEEK_FWD10, ID_SEEK_BACK10, ID_ADD_SUB, ID_SUB_DELAY_DOWN, ID_SUB_DELAY_UP, ID_STOP })
+    for (UINT id : { ID_RECORD, ID_SNAPSHOT, ID_COPY_FRAME, ID_NEXT_FRAME, ID_PREV_FRAME, ID_JUMP_TIME, ID_SEEK_FWD10, ID_SEEK_BACK10, ID_ADD_SUB, ID_SUB_DELAY_DOWN, ID_SUB_DELAY_UP, ID_STOP })
         en(id, active);
 }
 
@@ -539,6 +556,7 @@ void MainWindow::showContextMenu(int screenX, int screenY) {
     AppendMenuW(cm, MF_STRING | (_isFullscreen ? MF_CHECKED : 0), ID_FULLSCREEN, L"Fullscreen\tF");
     AppendMenuW(cm, MF_STRING | (_isMiniPlayer ? MF_CHECKED : 0), ID_MINI_PLAYER, L"Picture-in-Picture\tShift+P");
     AppendMenuW(cm, MF_STRING | (_hasVideo ? 0 : MF_GRAYED), ID_SNAPSHOT, L"Take Snapshot\tShift+S");
+    AppendMenuW(cm, MF_STRING | (_hasVideo ? 0 : MF_GRAYED), ID_COPY_FRAME, L"Copy Frame to Clipboard\tCtrl+Shift+C");
     AppendMenuW(cm, MF_STRING, ID_ROTATE, L"Rotate 90°\tCtrl+R");
     AppendMenuW(cm, MF_STRING | (_abStartMs.has_value() ? MF_CHECKED : 0), ID_AB_LOOP, L"A-B Loop\tShift+L");
     AppendMenuW(cm, MF_SEPARATOR, 0, nullptr);
@@ -784,6 +802,7 @@ void MainWindow::runAction(const std::string& action) {
     else if (action == "CycleCrop") setCrop(_cropIdx + 1);
     else if (action == "CycleZoom") setZoom(_zoomIdx + 1);
     else if (action == "Snapshot") takeSnapshot();
+    else if (action == "CopyFrame") copyFrameToClipboard();
     else if (action == "RotateVideo") rotateVideo();
     else if (action == "ShowTime") {
         showOsd(_engine.isActive() ? (TimeFormat::format(_engine.timeMs()) + L" / " + TimeFormat::format(_engine.lengthMs())) : L"Stopped");
@@ -1177,6 +1196,78 @@ void MainWindow::takeSnapshot() {
     std::wstring ext = _settings.current().snapshotFormat == L"jpg" ? L"jpg" : L"png";
     std::wstring file = (fs::path(folder) / (stem + L"-" + ts + L"-" + hms + L"." + ext)).wstring();
     if (!_engine.takeSnapshot(file)) showOsd(L"Snapshot failed");
+}
+
+void MainWindow::copyFrameToClipboard() {
+    if (!_engine.isActive() || !_hasVideo) { showOsd(L"No video frame to copy"); return; }
+    wchar_t tmpDir[MAX_PATH] = {};
+    DWORD len = GetTempPathW(MAX_PATH, tmpDir);
+    if (len == 0 || len >= MAX_PATH) { showOsd(L"Copy frame failed"); return; }
+    wchar_t fname[96];
+    std::swprintf(fname, 96, L"reel_clip_%lu_%llu.png", GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
+    std::wstring tempFile = (fs::path(tmpDir) / fname).wstring();
+    _pendingClipboardSnapshot = tempFile;
+    if (!_engine.takeSnapshot(tempFile)) {
+        _pendingClipboardSnapshot.clear();
+        showOsd(L"Copy frame failed");
+    }
+}
+
+bool MainWindow::copyImageFileToClipboard(const std::wstring& path) {
+    if (!_d2d.wic) return false;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    bool ok = false;
+    UINT w = 0, h = 0;
+    if (SUCCEEDED(_d2d.wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &frame)) &&
+        SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 &&
+        SUCCEEDED(_d2d.wic->CreateFormatConverter(&conv)) &&
+        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        const size_t stride = static_cast<size_t>(w) * 4;
+        const size_t imgBytes = stride * static_cast<size_t>(h);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + imgBytes);
+        if (hMem) {
+            auto* dst = static_cast<uint8_t*>(GlobalLock(hMem));
+            if (dst) {
+                auto* bi = reinterpret_cast<BITMAPINFOHEADER*>(dst);
+                ZeroMemory(bi, sizeof(BITMAPINFOHEADER));
+                bi->biSize = sizeof(BITMAPINFOHEADER);
+                bi->biWidth = static_cast<LONG>(w);
+                bi->biHeight = static_cast<LONG>(h); // positive = standard bottom-up DIB for max app compatibility
+                bi->biPlanes = 1;
+                bi->biBitCount = 32;
+                bi->biCompression = BI_RGB;
+                bi->biSizeImage = static_cast<DWORD>(imgBytes);
+
+                std::vector<uint8_t> topDown(imgBytes);
+                if (SUCCEEDED(conv->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(imgBytes), topDown.data()))) {
+                    uint8_t* dibPixels = dst + sizeof(BITMAPINFOHEADER);
+                    for (UINT y = 0; y < h; ++y) {
+                        std::memcpy(dibPixels + static_cast<size_t>(h - 1 - y) * stride,
+                                    topDown.data() + static_cast<size_t>(y) * stride, stride);
+                    }
+                    GlobalUnlock(hMem);
+                    if (OpenClipboard(_hwnd)) {
+                        EmptyClipboard();
+                        if (SetClipboardData(CF_DIB, hMem)) {
+                            ok = true;
+                            hMem = nullptr; // ownership transferred to clipboard
+                        }
+                        CloseClipboard();
+                    }
+                } else {
+                    GlobalUnlock(hMem);
+                }
+            }
+            if (hMem) GlobalFree(hMem);
+        }
+    }
+    if (conv) conv->Release();
+    if (frame) frame->Release();
+    if (dec) dec->Release();
+    return ok;
 }
 
 void MainWindow::toggleRecord() {
@@ -1676,7 +1767,17 @@ void MainWindow::drainVlcEvents() {
                 pushControlBarState();
                 break;
             case VlcEventKind::SnapshotTaken:
-                showOsd(L"Snapshot saved: " + fs::path(ev.strArg).filename().wstring());
+                if (!_pendingClipboardSnapshot.empty() &&
+                    (_wcsicmp(ev.strArg.c_str(), _pendingClipboardSnapshot.c_str()) == 0 ||
+                     _wcsicmp(fs::path(ev.strArg).filename().c_str(), fs::path(_pendingClipboardSnapshot).filename().c_str()) == 0)) {
+                    std::wstring tmpPath = ev.strArg.empty() ? _pendingClipboardSnapshot : ev.strArg;
+                    _pendingClipboardSnapshot.clear();
+                    bool copied = copyImageFileToClipboard(tmpPath);
+                    DeleteFileW(tmpPath.c_str());
+                    showOsd(copied ? L"Frame copied to clipboard" : L"Copy frame failed");
+                } else {
+                    showOsd(L"Snapshot saved: " + fs::path(ev.strArg).filename().wstring());
+                }
                 break;
         }
     }
@@ -1747,7 +1848,12 @@ void MainWindow::onMediaStarted() {
 }
 
 void MainWindow::onEndReached() {
-    if (auto cur = _playlist.current(); cur && cur->isFile()) _resume.forget(cur->location);
+    if (auto cur = _playlist.current(); cur && cur->isFile()) {
+        int64_t len = std::max<int64_t>(_lenMs, 10000);
+        _resume.update(cur->location, len, len);
+        saveState();
+        if (_fileBrowser) _fileBrowser->refreshVisuals();
+    }
     if (auto next = _playlist.peekNext(false)) {
         playItem(next);
     } else if (_playlist.items().size() == 1 && _playlist.loop() == LoopMode::Off && tryPlaySibling(+1)) {
@@ -2150,6 +2256,7 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 case ID_ALWAYS_ON_TOP: runAction("AlwaysOnTop"); break;
                 case ID_ROTATE: runAction("RotateVideo"); break;
                 case ID_SNAPSHOT: runAction("Snapshot"); break;
+                case ID_COPY_FRAME: runAction("CopyFrame"); break;
                 case ID_ADD_SUB: runAction("AddSubtitle"); break;
                 case ID_SUB_DELAY_DOWN: runAction("SubDelayDown"); break;
                 case ID_SUB_DELAY_UP: runAction("SubDelayUp"); break;
@@ -2190,6 +2297,10 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
             bool win = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
             if (ctrl && !alt && !shift && !win && (wp == '0' || wp == VK_NUMPAD0)) {
                 resetVideoZoom(true);
+                return 0;
+            }
+            if (ctrl && !alt && !shift && !win && wp == 'F' && _showFileBrowser && _fileBrowser) {
+                _fileBrowser->focusSearch();
                 return 0;
             }
             if (auto g = HotkeyMap::gestureFromVk(static_cast<UINT>(wp), ctrl, alt, shift, win)) {

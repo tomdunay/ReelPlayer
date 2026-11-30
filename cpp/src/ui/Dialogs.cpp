@@ -352,6 +352,46 @@ std::optional<MediaItemPtr> Dialogs::showOpenNetwork(HWND owner) {
     return std::make_shared<MediaItem>(url);
 }
 
+std::optional<std::wstring> Dialogs::promptText(HWND owner, const std::wstring& title, const std::wstring& label,
+                                                const std::wstring& initialText, bool selectStem) {
+    ModalDialog dlg;
+    if (!dlg.create(owner, title.c_str(), 460, 155)) return std::nullopt;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    CreateWindowW(L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE, 16, 14, 420, 20, dlg.hwnd, nullptr, hi, nullptr);
+    HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initialText.c_str(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 16, 38, 420, 26, dlg.hwnd, reinterpret_cast<HMENU>(101), hi, nullptr);
+    CreateWindowW(L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 260, 78, 84, 28, dlg.hwnd, reinterpret_cast<HMENU>(IDOK), hi, nullptr);
+    CreateWindowW(L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE, 352, 78, 84, 28, dlg.hwnd, reinterpret_cast<HMENU>(IDCANCEL), hi, nullptr);
+
+    std::wstring out;
+    dlg.handler = [&](HWND h, UINT m, WPARAM w, LPARAM) -> LRESULT {
+        if (m == WM_COMMAND && LOWORD(w) == IDOK) {
+            wchar_t buf[1024] = {};
+            GetWindowTextW(edit, buf, 1024);
+            out = trim(buf);
+            if (out.empty()) return 0;
+            dlg.accepted = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (m == WM_COMMAND && LOWORD(w) == IDCANCEL) { DestroyWindow(h); return 0; }
+        return -1;
+    };
+    SetFocus(edit);
+    if (selectStem) {
+        size_t dot = initialText.find_last_of(L'.');
+        if (dot != std::wstring::npos && dot > 0) {
+            SendMessageW(edit, EM_SETSEL, 0, static_cast<LPARAM>(dot));
+        } else {
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+        }
+    } else {
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
+    if (!dlg.runModal() || out.empty()) return std::nullopt;
+    return out;
+}
+
 std::optional<MediaItemPtr> Dialogs::showOpenDisc(HWND owner) {
     ModalDialog dlg;
     if (!dlg.create(owner, L"Open Disc", 460, 220)) return std::nullopt;

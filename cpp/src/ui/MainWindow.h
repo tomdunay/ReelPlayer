@@ -89,6 +89,8 @@ private:
     void acceptResume();
     void dismissResume();
     void takeSnapshot();
+    void copyFrameToClipboard();
+    bool copyImageFileToClipboard(const std::wstring& path);
     void toggleRecord();
     void rotateVideo();
     void setAspect(int idx);
@@ -204,6 +206,7 @@ private:
     std::wstring _title = L"Reel Player";
     std::wstring _statusText = L"Stopped";
     std::wstring _recordPath;
+    std::wstring _pendingClipboardSnapshot;
 
     int _aspectIdx = 0, _cropIdx = 0, _zoomIdx = 0, _deintIdx = 0;
     std::vector<ChapterMark> _chapters;
