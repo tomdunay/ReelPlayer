@@ -22,6 +22,7 @@ constexpr UINT_PTR TimerFsHideId = 3;
 constexpr UINT_PTR TimerClickPauseId = 4;
 constexpr UINT_PTR TimerBrowserAnimId = 5;
 constexpr UINT_PTR TimerSaveStateId = 6;
+constexpr UINT_PTR TimerBrowser2AnimId = 7;
 
 // Static menu command IDs
 enum CmdId : UINT {
@@ -187,14 +188,17 @@ bool MainWindow::create() {
         [this](const std::wstring& path) {
             showOsd(L"Moved to Recycle Bin: " + fs::path(path).filename().wstring());
         },
-        [this](const std::wstring& /*oldPath*/, const std::wstring& newPath) {
+        [this](const std::wstring& oldPath, const std::wstring& newPath) {
             fs::path np(newPath);
+            _moveHistory.push_back({ oldPath, newPath });
+            if (_moveHistory.size() > 20) _moveHistory.erase(_moveHistory.begin());
             if (_fileBrowser2 && _showFileBrowser2) {
                 _fileBrowser2->reloadDirectoryNode(np.parent_path().wstring());
+                _fileBrowser2->highlightFile(newPath);
             }
             std::wstring destName = np.parent_path().filename().wstring();
             if (destName.empty()) destName = np.parent_path().wstring();
-            showOsd(L"Moved " + np.filename().wstring() + L" to " + destName);
+            showOsd(L"Moved " + np.filename().wstring() + L" to " + destName + L"  (Ctrl+Z to undo)");
         },
         [this](const std::wstring& oldPath, const std::wstring& newPath) {
             if (auto cur = _playlist.current(); cur && cur->isFile() && _wcsicmp(cur->location.c_str(), oldPath.c_str()) == 0) {
@@ -214,6 +218,7 @@ bool MainWindow::create() {
         },
         [this](const std::wstring& dir) {
             _settings.current().fileBrowserDir = dir;
+            if (_fileBrowser2 && _showFileBrowser2) _fileBrowser2->refreshVisuals();
         },
         [this](int newWidthDip) {
             _settings.current().fileBrowserWidth = static_cast<double>(newWidthDip);
@@ -264,14 +269,17 @@ bool MainWindow::create() {
         [this](const std::wstring& path) {
             showOsd(L"Moved to Recycle Bin: " + fs::path(path).filename().wstring());
         },
-        [this](const std::wstring& /*oldPath*/, const std::wstring& newPath) {
+        [this](const std::wstring& oldPath, const std::wstring& newPath) {
             fs::path np(newPath);
+            _moveHistory.push_back({ oldPath, newPath });
+            if (_moveHistory.size() > 20) _moveHistory.erase(_moveHistory.begin());
             if (_fileBrowser && _showFileBrowser) {
                 _fileBrowser->reloadDirectoryNode(np.parent_path().wstring());
+                _fileBrowser->highlightFile(newPath);
             }
             std::wstring destName = np.parent_path().filename().wstring();
             if (destName.empty()) destName = np.parent_path().wstring();
-            showOsd(L"Moved " + np.filename().wstring() + L" to " + destName);
+            showOsd(L"Moved " + np.filename().wstring() + L" to " + destName + L"  (Ctrl+Z to undo)");
         },
         [this](const std::wstring& oldPath, const std::wstring& newPath) {
             if (auto cur = _playlist.current(); cur && cur->isFile() && _wcsicmp(cur->location.c_str(), oldPath.c_str()) == 0) {
@@ -289,10 +297,13 @@ bool MainWindow::create() {
             }
             return std::nullopt;
         },
-        nullptr,
+        [this](const std::wstring& /*dir*/) {
+            if (_fileBrowser && _showFileBrowser) _fileBrowser->refreshVisuals();
+        },
         [this](int newWidthDip) {
-            _fileBrowser2Width = static_cast<double>(newWidthDip);
+            _settings.current().fileBrowser2Width = static_cast<double>(newWidthDip);
             layoutChildren();
+            saveState();
         },
         nullptr,
         nullptr,
@@ -659,7 +670,8 @@ void MainWindow::layoutChildren() {
     int barH = (_isFullscreen || _isMiniPlayer) ? 0 : static_cast<int>(std::lround(D2DControlBar::BarHeight * scale));
     int browserFullW = 0;
     int browserVisW = 0;
-    int browser2W = 0;
+    int browser2FullW = 0;
+    int browser2VisW = 0;
     const bool allowBrowser = _fileBrowser && !_isFullscreen && !_isMiniPlayer && !_isMinimal;
     if (allowBrowser && (_showFileBrowser || _browserAnimProgress > 0.001f)) {
         int desired = static_cast<int>(std::lround(
@@ -668,9 +680,9 @@ void MainWindow::layoutChildren() {
                        static_cast<double>(FileBrowserPanel::MaxWidthDip)) * scale));
         int minVid = static_cast<int>(std::lround(200.0f * scale));
         int maxTotal = std::max(0, w - minVid);
-        if (_fileBrowser2 && _showFileBrowser2 && _showFileBrowser) {
+        if (_fileBrowser2 && (_showFileBrowser2 || _browser2AnimProgress > 0.001f)) {
             int desired2 = static_cast<int>(std::lround(
-                std::clamp(_fileBrowser2Width,
+                std::clamp(_settings.current().fileBrowser2Width,
                            static_cast<double>(FileBrowserPanel::MinWidthDip),
                            static_cast<double>(FileBrowserPanel::MaxWidthDip)) * scale));
             if (desired + desired2 > maxTotal && desired + desired2 > 0) {
@@ -680,14 +692,15 @@ void MainWindow::layoutChildren() {
             }
             browserFullW = desired;
             browserVisW = static_cast<int>(std::lround(static_cast<double>(browserFullW) * _browserAnimProgress));
-            browser2W = static_cast<int>(std::lround(static_cast<double>(desired2) * _browserAnimProgress));
+            browser2FullW = desired2;
+            browser2VisW = static_cast<int>(std::lround(static_cast<double>(browser2FullW) * _browser2AnimProgress * _browserAnimProgress));
         } else {
             int maxAllowed = std::max(0, w - static_cast<int>(std::lround(240.0f * scale)));
             browserFullW = std::min(desired, maxAllowed);
             browserVisW = static_cast<int>(std::lround(static_cast<double>(browserFullW) * _browserAnimProgress));
         }
     }
-    int totalBrowserW = browserVisW + browser2W;
+    int totalBrowserW = browserVisW + browser2VisW;
     int vidW = std::max<int>(1, w - totalBrowserW);
     int vidH = std::max<int>(1, h - menuH - barH);
 
@@ -711,8 +724,9 @@ void MainWindow::layoutChildren() {
         placeChild(_fileBrowser->hwnd(), panelX, menuH, std::max(1, browserFullW), std::max<int>(1, h - menuH), showPanel);
     }
     if (_fileBrowser2) {
-        bool showPanel2 = (_showFileBrowser2 && allowBrowser && browser2W > 0);
-        placeChild(_fileBrowser2->hwnd(), browserVisW, menuH, std::max(1, browser2W), std::max<int>(1, h - menuH), showPanel2);
+        bool showPanel2 = (allowBrowser && browser2FullW > 0 && browser2VisW > 0);
+        int panel2X = browserVisW + browser2VisW - browser2FullW;
+        placeChild(_fileBrowser2->hwnd(), panel2X, menuH, std::max(1, browser2FullW), std::max<int>(1, h - menuH), showPanel2);
     }
     if (_dockedBar) {
         bool showBar = !(_isFullscreen || _isMiniPlayer);
@@ -1697,8 +1711,7 @@ void MainWindow::setFileBrowser(bool on, bool animate) {
     _showFileBrowser = on;
     _settings.current().showFileBrowser = on;
     if (!on && _showFileBrowser2) {
-        _showFileBrowser2 = false;
-        if (_fileBrowser) _fileBrowser->setDualPaneTarget(false);
+        setFileBrowser2(false, false);
     }
     if (_menuBar) _menuBar->setSidebarActive(on);
     if (on && _fileBrowser) {
@@ -1744,23 +1757,129 @@ void MainWindow::setFileBrowser(bool on, bool animate) {
     saveState();
 }
 
-void MainWindow::setFileBrowser2(bool on) {
+void MainWindow::setFileBrowser2(bool on, bool animate) {
     if (on && !_showFileBrowser) setFileBrowser(true, false);
     _showFileBrowser2 = on;
     if (_fileBrowser) {
         if (on) {
-            _fileBrowser->setDualPaneTarget(true, [this]() {
+            _fileBrowser->setDualPaneMode(DualPaneArrow::Right, false, [this]() {
                 return _fileBrowser2 ? _fileBrowser2->currentDirectory() : L"";
             });
         } else {
-            _fileBrowser->setDualPaneTarget(false);
+            _fileBrowser->setDualPaneMode(DualPaneArrow::None, false);
         }
     }
-    if (on && _fileBrowser2) {
-        if (auto cur = _playlist.current(); cur && cur->isFile()) _fileBrowser2->setActiveFile(cur->location);
-        if (_fileBrowser2->currentDirectory().empty()) _fileBrowser2->refresh(); // opens "This PC" (all drives)
+    if (_fileBrowser2) {
+        if (on) {
+            _fileBrowser2->setDualPaneMode(DualPaneArrow::Left, true, [this]() {
+                return _fileBrowser ? _fileBrowser->currentDirectory() : L"";
+            });
+            if (auto cur = _playlist.current(); cur && cur->isFile()) _fileBrowser2->setActiveFile(cur->location);
+            if (_fileBrowser2->currentDirectory().empty()) _fileBrowser2->refresh(); // opens "This PC" (all drives)
+        } else {
+            _fileBrowser2->setDualPaneMode(DualPaneArrow::None, false);
+        }
+    }
+
+    const float target = on ? 1.0f : 0.0f;
+    if (!animate || !_hwnd || !IsWindowVisible(_hwnd)) {
+        _browser2AnimProgress = target;
+        _browser2AnimFrom = target;
+        _browser2AnimTarget = target;
+        if (_browser2AnimActive && _hwnd) KillTimer(_hwnd, TimerBrowser2AnimId);
+        _browser2AnimActive = false;
+        layoutChildren();
+    } else {
+        if (_qpcFreq == 0) {
+            LARGE_INTEGER f{};
+            QueryPerformanceFrequency(&f);
+            _qpcFreq = std::max<int64_t>(1, f.QuadPart);
+        }
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        _browser2AnimFrom = _browser2AnimProgress;
+        _browser2AnimTarget = target;
+        _browser2AnimStartQpc = now.QuadPart;
+        if (!_browser2AnimActive) {
+            _browser2AnimActive = true;
+            SetTimer(_hwnd, TimerBrowser2AnimId, 8, nullptr);
+        }
+        tickFileBrowser2Anim();
+    }
+}
+
+void MainWindow::tickFileBrowser2Anim() {
+    if (!_browser2AnimActive) return;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const double elapsed = static_cast<double>(now.QuadPart - _browser2AnimStartQpc) / static_cast<double>(_qpcFreq);
+    const double dist = std::abs(static_cast<double>(_browser2AnimTarget - _browser2AnimFrom));
+    const double dur = std::max(0.08, 0.24 * dist);
+    const float u = static_cast<float>(std::clamp(elapsed / dur, 0.0, 1.0));
+    const float eased = 1.0f - (1.0f - u) * (1.0f - u) * (1.0f - u);
+    _browser2AnimProgress = _browser2AnimFrom + (_browser2AnimTarget - _browser2AnimFrom) * eased;
+
+    if (u >= 1.0f) {
+        _browser2AnimProgress = _browser2AnimTarget;
+        _browser2AnimActive = false;
+        if (_hwnd) KillTimer(_hwnd, TimerBrowser2AnimId);
     }
     layoutChildren();
+}
+
+void MainWindow::undoLastMove() {
+    if (_moveHistory.empty()) {
+        showOsd(L"Nothing to undo");
+        return;
+    }
+    MoveRecord rec = _moveHistory.back();
+    _moveHistory.pop_back();
+
+    std::error_code ec;
+    if (!fs::exists(fs::path(rec.newPath), ec)) {
+        showOsd(L"Undo failed: moved file no longer exists");
+        return;
+    }
+    fs::path origParent = fs::path(rec.oldPath).parent_path();
+    if (!fs::exists(origParent, ec)) {
+        showOsd(L"Undo failed: original folder no longer exists");
+        return;
+    }
+
+    if (_dockedBar) _dockedBar->cancelThumbnailWork();
+    if (_fullscreenBar) _fullscreenBar->cancelThumbnailWork();
+    auto cur = _playlist.current();
+    auto eng = _engine.currentItem();
+    if ((cur && cur->isFile() && _wcsicmp(cur->location.c_str(), rec.newPath.c_str()) == 0) ||
+        (eng && eng->isFile() && _wcsicmp(eng->location.c_str(), rec.newPath.c_str()) == 0)) {
+        stopPlayback();
+        _engine.releaseMediaSync();
+    }
+
+    bool ok = MoveFileExW(rec.newPath.c_str(), rec.oldPath.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) {
+        Sleep(150);
+        ok = MoveFileExW(rec.newPath.c_str(), rec.oldPath.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) != 0;
+    }
+    if (ok) {
+        std::wstring movedParent = fs::path(rec.newPath).parent_path().wstring();
+        std::wstring origDir = origParent.wstring();
+        if (_fileBrowser) {
+            _fileBrowser->removeFileNodeByPath(rec.newPath);
+            _fileBrowser->reloadDirectoryNode(movedParent);
+            _fileBrowser->reloadDirectoryNode(origDir);
+            _fileBrowser->highlightFile(rec.oldPath);
+        }
+        if (_fileBrowser2) {
+            _fileBrowser2->removeFileNodeByPath(rec.newPath);
+            _fileBrowser2->reloadDirectoryNode(movedParent);
+            _fileBrowser2->reloadDirectoryNode(origDir);
+            _fileBrowser2->highlightFile(rec.oldPath);
+        }
+        showOsd(L"Undid move: " + fs::path(rec.oldPath).filename().wstring());
+    } else {
+        showOsd(L"Could not undo move (file may be in use)");
+    }
 }
 
 void MainWindow::tickFileBrowserAnim() {
@@ -2241,6 +2360,8 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (wp == TimerBrowserAnimId) {
                 tickFileBrowserAnim();
+            } else if (wp == TimerBrowser2AnimId) {
+                tickFileBrowser2Anim();
             } else if (wp == TimerSaveStateId) {
                 flushSaveState();
             } else if (wp == TimerClickPauseId) {
@@ -2426,6 +2547,10 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 _fileBrowser->focusSearch();
                 return 0;
             }
+            if (ctrl && !alt && !shift && !win && wp == 'Z' && !_moveHistory.empty()) {
+                undoLastMove();
+                return 0;
+            }
             if (auto g = HotkeyMap::gestureFromVk(static_cast<UINT>(wp), ctrl, alt, shift, win)) {
                 if (auto act = _hotkeys.resolve(*g)) {
                     runAction(*act);
@@ -2466,6 +2591,7 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(_hwnd, TimerAnimId);
             KillTimer(_hwnd, TimerFsHideId);
             KillTimer(_hwnd, TimerBrowserAnimId);
+            KillTimer(_hwnd, TimerBrowser2AnimId);
             KillTimer(_hwnd, TimerSaveStateId);
             DestroyWindow(_hwnd);
             return 0;

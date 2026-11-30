@@ -5,12 +5,15 @@
 #include <dwrite.h>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace reel {
 
 enum class FileSortMode { Name = 0, Size = 1, DateCreated = 2 };
+enum class DualPaneArrow { None = 0, Right = 1, Left = 2 };
 
 struct FileBrowserCallbacks {
     std::function<void(const std::wstring&)> onPlayFile;
@@ -48,10 +51,12 @@ public:
     void setRecentMoveDirs(const std::vector<std::wstring>& dirs);
     void setActiveFile(const std::wstring& path);
     void setDualPaneButtonVisible(bool visible);
-    void setDualPaneTarget(bool active, std::function<std::wstring()> getTargetDir = nullptr);
+    void setDualPaneMode(DualPaneArrow arrow, bool isTargetPane, std::function<std::wstring()> getTargetDir = nullptr);
+    void highlightFile(const std::wstring& path);
     void openDirectory(const std::wstring& dir);
     void refresh();
     void reloadDirectoryNode(const std::wstring& dir);
+    void removeFileNodeByPath(const std::wstring& filePath);
     void focusSearch();
     void refreshVisuals() { redraw(); }
     const std::wstring& currentDirectory() const { return _currentDir; }
@@ -107,9 +112,15 @@ private:
     void toggleFolder(Node* node);
     void deleteNode(Node* node, bool confirm = true);
     void renameNode(Node* node);
+    void createNewFolder(const std::wstring& parentDir);
     void moveNodeToDirectory(Node* node, const std::wstring& destDir);
     void rememberMoveDirectory(const std::wstring& dir);
     Node* findDirNode(Node* cur, const std::wstring& normPath);
+    Node* findNodeByPath(Node* cur, const std::wstring& path);
+    bool canQuickMoveNode(const Node* node, std::wstring* outTargetDir = nullptr) const;
+    void updateTooltip();
+    void showTooltip(int screenX, int screenY, const std::wstring& text);
+    void hideTooltip();
     void setFilterVisible(bool visible, bool focusEdit = false);
     void layoutFilterEdit();
     bool nodeMatchesFilter(const Node* node) const;
@@ -158,9 +169,18 @@ private:
     Node* _selectedNode = nullptr;
 
     bool _showDualPaneBtn = true;
-    bool _dualPaneActive = false;
-    bool _movingFile = false;
+    DualPaneArrow _dualArrow = DualPaneArrow::None;
+    bool _isTargetPane = false;
     std::function<std::wstring()> _getDualPaneTargetDir;
+
+    // Async background move progress (lowercased srcPath -> 0.0..1.0) & newly arrived flash highlight
+    std::unordered_map<std::wstring, float> _activeMoves;
+    std::wstring _highlightPath;
+    float _highlightAlpha = 0.0f;
+
+    // Lightweight Direct2D tooltip popup for header buttons & move arrows
+    HWND _tipHwnd = nullptr;
+    std::wstring _lastTipText;
 
     float _scrollY = 0.0f;
     float _targetScrollY = 0.0f;

@@ -59,6 +59,7 @@ struct AppSettings {
     double playlistWidth = 320;
     bool showFileBrowser = false;
     double fileBrowserWidth = 280;
+    double fileBrowser2Width = 280;
     std::wstring fileBrowserDir;
     std::wstring fileBrowserSort = L"Name"; // Name | Size | Date
     bool fileBrowserSortAsc = true;

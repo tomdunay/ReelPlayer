@@ -132,6 +132,7 @@ AppSettings& SettingsService::load() {
         getDbl("PlaylistWidth", s.playlistWidth);
         getBool("ShowFileBrowser", s.showFileBrowser);
         getDbl("FileBrowserWidth", s.fileBrowserWidth);
+        getDbl("FileBrowser2Width", s.fileBrowser2Width);
         getWstr("FileBrowserDir", s.fileBrowserDir);
         getWstr("FileBrowserSort", s.fileBrowserSort);
         getBool("FileBrowserSortAsc", s.fileBrowserSortAsc);
@@ -197,6 +198,7 @@ bool SettingsService::save() const {
         j["PlaylistWidth"] = s.playlistWidth;
         j["ShowFileBrowser"] = s.showFileBrowser;
         j["FileBrowserWidth"] = s.fileBrowserWidth;
+        j["FileBrowser2Width"] = s.fileBrowser2Width;
         j["FileBrowserDir"] = s.fileBrowserDir.empty() ? json(nullptr) : json(toUtf8(s.fileBrowserDir));
         j["FileBrowserSort"] = toUtf8(s.fileBrowserSort);
         j["FileBrowserSortAsc"] = s.fileBrowserSortAsc;
