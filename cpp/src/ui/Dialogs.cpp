@@ -229,14 +229,14 @@ std::vector<std::wstring> Dialogs::openFiles(HWND owner, const std::wstring& ini
     return out;
 }
 
-std::optional<std::wstring> Dialogs::openFolder(HWND owner, const std::wstring& initDir) {
+std::optional<std::wstring> Dialogs::openFolder(HWND owner, const std::wstring& initDir, const wchar_t* title) {
     IFileOpenDialog* dlg = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) || !dlg)
         return std::nullopt;
     DWORD opts = 0;
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dlg->SetTitle(L"Open folder");
+    dlg->SetTitle((title && title[0]) ? title : L"Open folder");
     if (!initDir.empty()) {
         IShellItem* si = nullptr;
         if (SUCCEEDED(SHCreateItemFromParsingName(initDir.c_str(), nullptr, IID_PPV_ARGS(&si))) && si) {

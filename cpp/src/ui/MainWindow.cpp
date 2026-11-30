@@ -169,6 +169,16 @@ bool MainWindow::create() {
         [this](const std::wstring& path) {
             showOsd(L"Moved to Recycle Bin: " + fs::path(path).filename().wstring());
         },
+        [this](const std::wstring& /*oldPath*/, const std::wstring& newPath) {
+            fs::path np(newPath);
+            std::wstring destName = np.parent_path().filename().wstring();
+            if (destName.empty()) destName = np.parent_path().wstring();
+            showOsd(L"Moved " + np.filename().wstring() + L" to " + destName);
+        },
+        [this](const std::vector<std::wstring>& dirs) {
+            _settings.current().recentMoveDirs = dirs;
+            saveState();
+        },
         [this](const std::wstring& dir) {
             _settings.current().fileBrowserDir = dir;
         },
@@ -191,6 +201,7 @@ bool MainWindow::create() {
         if (s.fileBrowserSort == L"Size") sm = FileSortMode::Size;
         else if (s.fileBrowserSort == L"Date") sm = FileSortMode::DateCreated;
         _fileBrowser->setSort(sm, s.fileBrowserSortAsc);
+        _fileBrowser->setRecentMoveDirs(s.recentMoveDirs);
     }
 
     // Video host child HWND

@@ -21,10 +21,12 @@ constexpr int BTN_SORT    = 3;
 constexpr int BTN_REFRESH = 4;
 constexpr int BTN_CLOSE   = 5;
 
-constexpr UINT CTX_PLAY     = 601;
-constexpr UINT CTX_DELETE   = 602;
-constexpr UINT CTX_OPENROOT = 603;
-constexpr UINT CTX_REVEAL   = 604;
+constexpr UINT CTX_PLAY             = 601;
+constexpr UINT CTX_DELETE           = 602;
+constexpr UINT CTX_OPENROOT         = 603;
+constexpr UINT CTX_REVEAL           = 604;
+constexpr UINT CTX_MOVE_CHOOSE      = 605;
+constexpr UINT CTX_MOVE_RECENT_BASE = 620;
 
 constexpr float kHeaderH = 48.0f;
 constexpr float kRowH    = 32.0f;
@@ -81,6 +83,25 @@ std::wstring formatFileSize(uint64_t bytes) {
         std::swprintf(buf, 32, L"%llu B", static_cast<unsigned long long>(bytes));
     }
     return buf;
+}
+
+std::wstring normalizeDirPath(const std::wstring& dir) {
+    if (dir.empty()) return {};
+    std::wstring norm = fs::path(dir).lexically_normal().wstring();
+    while (norm.size() > 3 && (norm.back() == L'\\' || norm.back() == L'/')) {
+        norm.pop_back();
+    }
+    return norm;
+}
+
+std::wstring escapeMenuAmpersands(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 4);
+    for (wchar_t c : s) {
+        if (c == L'&') out.push_back(L'&');
+        out.push_back(c);
+    }
+    return out;
 }
 } // namespace
 
@@ -526,14 +547,16 @@ void FileBrowserPanel::toggleFolder(Node* node) {
     redraw();
 }
 
-void FileBrowserPanel::deleteNode(Node* node) {
+void FileBrowserPanel::deleteNode(Node* node, bool confirm) {
     if (!node || node->isDir) return;
     std::wstring path = node->path;
     std::wstring name = node->name;
-    std::wstring prompt = L"Move \"" + name + L"\" to the Recycle Bin?";
-    if (MessageBoxW(_parent ? _parent : _hwnd, prompt.c_str(), L"Delete Video File",
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
-        return;
+    if (confirm) {
+        std::wstring prompt = L"Move \"" + name + L"\" to the Recycle Bin?";
+        if (MessageBoxW(_parent ? _parent : _hwnd, prompt.c_str(), L"Delete Video File",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
     }
 
     if (_cb.onBeforeDelete) _cb.onBeforeDelete(path);
@@ -565,6 +588,155 @@ void FileBrowserPanel::deleteNode(Node* node) {
     }
 }
 
+void FileBrowserPanel::setRecentMoveDirs(const std::vector<std::wstring>& dirs) {
+    _recentMoveDirs.clear();
+    for (const auto& d : dirs) {
+        std::wstring norm = normalizeDirPath(d);
+        if (norm.empty()) continue;
+        bool dup = false;
+        for (const auto& existing : _recentMoveDirs) {
+            if (_wcsicmp(existing.c_str(), norm.c_str()) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            _recentMoveDirs.push_back(std::move(norm));
+            if (_recentMoveDirs.size() >= MaxRecentMoveDirs) break;
+        }
+    }
+}
+
+void FileBrowserPanel::rememberMoveDirectory(const std::wstring& dir) {
+    std::wstring norm = normalizeDirPath(dir);
+    if (norm.empty()) return;
+    _recentMoveDirs.erase(
+        std::remove_if(_recentMoveDirs.begin(), _recentMoveDirs.end(),
+            [&norm](const std::wstring& existing) { return _wcsicmp(existing.c_str(), norm.c_str()) == 0; }),
+        _recentMoveDirs.end());
+    _recentMoveDirs.insert(_recentMoveDirs.begin(), std::move(norm));
+    if (_recentMoveDirs.size() > MaxRecentMoveDirs) {
+        _recentMoveDirs.resize(MaxRecentMoveDirs);
+    }
+    if (_cb.onRecentMoveDirsChanged) _cb.onRecentMoveDirsChanged(_recentMoveDirs);
+}
+
+FileBrowserPanel::Node* FileBrowserPanel::findDirNode(Node* cur, const std::wstring& normPath) {
+    if (!cur) return nullptr;
+    if (cur != _root.get() && cur->isDir) {
+        if (_wcsicmp(normalizeDirPath(cur->path).c_str(), normPath.c_str()) == 0) return cur;
+    }
+    for (auto& ch : cur->children) {
+        if (ch->isDir) {
+            if (Node* found = findDirNode(ch.get(), normPath)) return found;
+        }
+    }
+    return nullptr;
+}
+
+void FileBrowserPanel::moveNodeToDirectory(Node* node, const std::wstring& destDir) {
+    if (!node || node->isDir || destDir.empty()) return;
+    HWND owner = _parent ? _parent : _hwnd;
+    std::wstring srcPath = node->path;
+    std::wstring name = node->name;
+    std::wstring normDest = normalizeDirPath(destDir);
+
+    std::error_code ec;
+    if (!fs::exists(fs::path(normDest), ec) || !fs::is_directory(fs::path(normDest), ec)) {
+        MessageBoxW(owner,
+                    L"The destination folder does not exist or is not accessible.",
+                    L"Move Video File", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    fs::path dstFsPath = fs::path(normDest) / fs::path(srcPath).filename();
+    std::wstring dstPath = dstFsPath.wstring();
+
+    if (_wcsicmp(srcPath.c_str(), dstPath.c_str()) == 0 ||
+        (fs::exists(dstFsPath, ec) && fs::equivalent(fs::path(srcPath), dstFsPath, ec))) {
+        return;
+    }
+
+    if (fs::exists(dstFsPath, ec)) {
+        std::wstring prompt = L"\"" + name + L"\" already exists in \"" + normDest + L"\".\n\nReplace the existing file?";
+        if (MessageBoxW(owner, prompt.c_str(), L"Move Video File",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+    }
+
+    // Release file handle if this video is currently playing
+    if (_cb.onBeforeDelete) _cb.onBeforeDelete(srcPath);
+
+    std::wstring fromDoubleNull = srcPath;
+    fromDoubleNull.push_back(L'\0');
+    fromDoubleNull.push_back(L'\0');
+
+    std::wstring toDoubleNull = dstPath;
+    toDoubleNull.push_back(L'\0');
+    toDoubleNull.push_back(L'\0');
+
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = owner;
+    op.wFunc = FO_MOVE;
+    op.pFrom = fromDoubleNull.c_str();
+    op.pTo = toDoubleNull.c_str();
+    // Omit FOF_SILENT so large cross-drive moves show Windows' native progress dialog with Cancel.
+    op.fFlags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI;
+
+    int res = SHFileOperationW(&op);
+    if (op.fAnyOperationsAborted) {
+        return;
+    }
+
+    bool moved = (res == 0);
+    if (!moved) {
+        // Retry once via MoveFileExW (handles brief sharing violations after stopping playback
+        // and explicitly copies + deletes source across different drives).
+        Sleep(150);
+        moved = MoveFileExW(srcPath.c_str(), dstPath.c_str(),
+                            MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING) != 0;
+    }
+
+    if (moved) {
+        // Guarantee original file is removed even across different drives/attributes.
+        if (fs::exists(fs::path(srcPath), ec) && fs::exists(dstFsPath, ec)) {
+            DWORD attrs = GetFileAttributesW(srcPath.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+                SetFileAttributesW(srcPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+            }
+            DeleteFileW(srcPath.c_str());
+        }
+
+        if (fs::exists(fs::path(srcPath), ec)) {
+            MessageBoxW(owner,
+                        L"The file was copied to the destination, but the original file could not be deleted because it is in use.",
+                        L"Move Video File", MB_OK | MB_ICONWARNING);
+            return;
+        }
+
+        rememberMoveDirectory(normDest);
+
+        if (_selectedNode == node) _selectedNode = nullptr;
+        if (Node* par = node->parent) {
+            auto& v = par->children;
+            v.erase(std::remove_if(v.begin(), v.end(), [node](const std::unique_ptr<Node>& p) { return p.get() == node; }), v.end());
+        }
+        if (Node* destNode = findDirNode(_root.get(), normDest); destNode && destNode->loaded) {
+            destNode->loaded = false;
+            loadChildren(destNode);
+        }
+        rebuildFlatRows();
+        clampScroll();
+        redraw();
+        if (_cb.onFileMoved) _cb.onFileMoved(srcPath, dstPath);
+    } else {
+        MessageBoxW(owner,
+                    L"Could not move the file. It may be in use by another program or the destination may be read-only.",
+                    L"Move Video File", MB_OK | MB_ICONERROR);
+    }
+}
+
 void FileBrowserPanel::showContextMenu(Node* node, int screenX, int screenY) {
     if (!node) return;
     HMENU menu = CreatePopupMenu();
@@ -574,6 +746,24 @@ void FileBrowserPanel::showContextMenu(Node* node, int screenX, int screenY) {
     } else {
         AppendMenuW(menu, MF_STRING, CTX_PLAY, L"Play Video");
         AppendMenuW(menu, MF_STRING, CTX_REVEAL, L"Show in File Explorer");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+        HMENU moveMenu = CreatePopupMenu();
+        AppendMenuW(moveMenu, MF_STRING, CTX_MOVE_CHOOSE, L"Choose Folder...");
+        if (!_recentMoveDirs.empty()) {
+            AppendMenuW(moveMenu, MF_SEPARATOR, 0, nullptr);
+            std::wstring parentDir = normalizeDirPath(fs::path(node->path).parent_path().wstring());
+            for (size_t i = 0; i < _recentMoveDirs.size() && i < MaxRecentMoveDirs; ++i) {
+                UINT flags = MF_STRING;
+                if (_wcsicmp(normalizeDirPath(_recentMoveDirs[i]).c_str(), parentDir.c_str()) == 0) {
+                    flags |= MF_GRAYED;
+                }
+                std::wstring label = escapeMenuAmpersands(_recentMoveDirs[i]);
+                AppendMenuW(moveMenu, flags, CTX_MOVE_RECENT_BASE + static_cast<UINT>(i), label.c_str());
+            }
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(moveMenu), L"Move to");
+
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, CTX_DELETE, L"Delete Video (Move to Recycle Bin)...\tDel");
     }
@@ -587,6 +777,15 @@ void FileBrowserPanel::showContextMenu(Node* node, int screenX, int screenY) {
     } else if (cmd == CTX_REVEAL) {
         std::wstring arg = L"/select,\"" + node->path + L"\"";
         ShellExecuteW(_hwnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+    } else if (cmd == CTX_MOVE_CHOOSE && !node->isDir) {
+        std::wstring initDir = fs::path(node->path).parent_path().wstring();
+        if (initDir.empty()) initDir = _currentDir;
+        if (auto folder = Dialogs::openFolder(_parent ? _parent : _hwnd, initDir, L"Move video to folder")) {
+            moveNodeToDirectory(node, *folder);
+        }
+    } else if (cmd >= CTX_MOVE_RECENT_BASE && cmd < CTX_MOVE_RECENT_BASE + _recentMoveDirs.size() && !node->isDir) {
+        std::wstring dest = _recentMoveDirs[cmd - CTX_MOVE_RECENT_BASE];
+        moveNodeToDirectory(node, dest);
     } else if (cmd == CTX_DELETE && !node->isDir) {
         deleteNode(node);
     }
@@ -1036,7 +1235,7 @@ LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                     toggleFolder(n);
                 } else {
                     if (ptInRect(deleteBtnRectForRow(_rows[idx], _lastInnerW), x, y)) {
-                        deleteNode(n);
+                        deleteNode(n, false);
                         return 0;
                     }
                     fs::path p(n->path);

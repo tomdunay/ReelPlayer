@@ -33,7 +33,7 @@ struct EffectsState {
 class Dialogs {
 public:
     static std::vector<std::wstring> openFiles(HWND owner, const std::wstring& initDir, bool multiple);
-    static std::optional<std::wstring> openFolder(HWND owner, const std::wstring& initDir);
+    static std::optional<std::wstring> openFolder(HWND owner, const std::wstring& initDir, const wchar_t* title = L"Open folder");
     static std::optional<std::wstring> openSubtitle(HWND owner, const std::wstring& initDir);
     static std::optional<std::wstring> savePlaylist(HWND owner, const std::wstring& initDir);
 

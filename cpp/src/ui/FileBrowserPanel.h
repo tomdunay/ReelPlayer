@@ -16,6 +16,8 @@ struct FileBrowserCallbacks {
     std::function<void(const std::wstring&)> onPlayFile;
     std::function<void(const std::wstring&)> onBeforeDelete;
     std::function<void(const std::wstring&)> onFileDeleted;
+    std::function<void(const std::wstring&, const std::wstring&)> onFileMoved; // (oldPath, newPath)
+    std::function<void(const std::vector<std::wstring>&)> onRecentMoveDirsChanged;
     std::function<void(const std::wstring&)> onDirectoryChanged;
     std::function<void(int)> onWidthChanged; // new width in DIPs
     std::function<void(FileSortMode, bool)> onSortChanged;
@@ -29,6 +31,7 @@ public:
     static constexpr int MinWidthDip = 200;
     static constexpr int MaxWidthDip = 640;
     static constexpr int SplitterDip = 5;
+    static constexpr size_t MaxRecentMoveDirs = 10;
 
     explicit FileBrowserPanel(D2DContext& ctx);
     ~FileBrowserPanel();
@@ -39,6 +42,7 @@ public:
     void setCallbacks(FileBrowserCallbacks cb) { _cb = std::move(cb); }
     void setDarkTheme(bool dark);
     void setSort(FileSortMode mode, bool ascending);
+    void setRecentMoveDirs(const std::vector<std::wstring>& dirs);
     void setActiveFile(const std::wstring& path);
     void openDirectory(const std::wstring& dir);
     void refresh();
@@ -93,7 +97,10 @@ private:
     void flattenChildren(Node* parent, int depth, float scaleAlpha, float& y);
 
     void toggleFolder(Node* node);
-    void deleteNode(Node* node);
+    void deleteNode(Node* node, bool confirm = true);
+    void moveNodeToDirectory(Node* node, const std::wstring& destDir);
+    void rememberMoveDirectory(const std::wstring& dir);
+    Node* findDirNode(Node* cur, const std::wstring& normPath);
     void navigateUp();
     void browseForFolder();
     void showSortMenu(int screenX, int screenY);
@@ -145,6 +152,7 @@ private:
 
     std::wstring _currentDir;
     std::wstring _activeFile;
+    std::vector<std::wstring> _recentMoveDirs;
     Node* _currentDirNode = nullptr;
     Node* _pendingScrollNode = nullptr;
     std::unique_ptr<Node> _root;
