@@ -73,20 +73,36 @@ void FastCurateSession::clear() {
     _totalInitial = 0;
 }
 
-std::wstring FastCurateSession::onSlotDeleted(int slotIndex) {
-    if (slotIndex < 0 || slotIndex >= static_cast<int>(_slots.size())) return {};
-    if (_slots[slotIndex].empty()) return {};
+void FastCurateSession::onSlotDeleted(int slotIndex) {
+    if (slotIndex < 0 || slotIndex >= static_cast<int>(_slots.size())) return;
+    if (_slots[slotIndex].empty()) return;
 
     ++_deletedCount;
-    if (!_queue.empty()) {
-        _slots[slotIndex] = std::move(_queue.front());
-        _queue.pop_front();
-        _slotSeq[slotIndex] = ++_nextSeq;
-        return _slots[slotIndex];
-    }
     _slots[slotIndex].clear();
     _slotSeq[slotIndex] = 0;
-    return {};
+}
+
+BatchAdvanceResult FastCurateSession::advanceBatch(const std::function<bool(int)>& isSlotBusy) {
+    BatchAdvanceResult res;
+    for (int i = 0; i < static_cast<int>(_slots.size()); ++i) {
+        if (isSlotBusy && isSlotBusy(i)) continue;
+        bool hadVideo = !_slots[i].empty();
+        if (hadVideo) {
+            ++_keptCount;
+            ++res.keptCount;
+            _slots[i].clear();
+            _slotSeq[i] = 0;
+        }
+        if (!_queue.empty()) {
+            _slots[i] = std::move(_queue.front());
+            _queue.pop_front();
+            _slotSeq[i] = ++_nextSeq;
+            res.startSlots.push_back(i);
+        } else if (hadVideo) {
+            res.stopSlots.push_back(i);
+        }
+    }
+    return res;
 }
 
 AdvanceResult FastCurateSession::advanceOldest(const std::function<bool(int)>& isSlotBusy) {

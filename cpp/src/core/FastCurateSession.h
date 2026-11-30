@@ -18,6 +18,12 @@ struct AdvanceResult {
     std::wstring nextPath;
 };
 
+struct BatchAdvanceResult {
+    int keptCount = 0;
+    std::vector<int> startSlots;
+    std::vector<int> stopSlots;
+};
+
 /// Pure state manager for Fast Curate: alphabetical video queue, visible grid slots,
 /// immediate slot replacement on deletion, and dynamic grid-size changes.
 class FastCurateSession {
@@ -34,13 +40,16 @@ public:
     void load(const std::wstring& folder, std::vector<std::wstring> videos, int slotCount);
     void clear();
 
-    /// Marks `slotIndex` as deleted and replaces it with the next video in alphabetical order
-    /// (or leaves it blank if the queue is exhausted). Returns the replacement path, or empty.
-    std::wstring onSlotDeleted(int slotIndex);
+    /// Marks `slotIndex` as deleted and leaves that slot blank (does not auto-fill from queue).
+    void onSlotDeleted(int slotIndex);
 
     /// Keeps (removes from grid without deleting) the oldest video currently in the grid
     /// and fills its slot with the next video in alphabetical order (or leaves it blank if exhausted).
     AdvanceResult advanceOldest(const std::function<bool(int)>& isSlotBusy = nullptr);
+
+    /// Keeps any currently displayed videos in non-busy slots and loads up to `slotCount()`
+    /// next videos from the queue across all open slots in one batch.
+    BatchAdvanceResult advanceBatch(const std::function<bool(int)>& isSlotBusy = nullptr);
 
     /// Dynamically resizes the number of visible grid slots.
     /// Expanding fills new slots from the queue (`outStartSlots`).

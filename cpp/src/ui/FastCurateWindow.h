@@ -35,6 +35,7 @@ public:
 
     bool create(HWND referenceOwner);
     void showAndFocus();
+    void openFolder(const std::wstring& folder) { loadFolder(folder); }
     void setDarkTheme(bool dark);
     void setCallbacks(FastCurateCallbacks cb) { _cb = std::move(cb); }
     void closeNow();
@@ -87,6 +88,7 @@ private:
         CountValue,
         CountPlus,
         KeepNext,
+        NextBatch,
         PlayPauseAll,
         MuteAll,
         TileDelete,
@@ -125,8 +127,12 @@ private:
     void promptSlotCount();
     void triggerDeleteSlot(int slotIndex);
     void advanceOldestVideo();
+    void advanceNextBatch();
     void togglePauseAll();
     void toggleMuteAll();
+    bool shouldSlotBeMuted(int slotIndex) const { return _mutedAll || slotIndex != _activeAudioSlot; }
+    void syncSlotAudio();
+    void scheduleAudioEnforce();
     void setStatusMessage(const std::wstring& msg, bool isError = false);
 
     // Worker thread (owns all libVLC handles and performs Recycle Bin operations)
@@ -159,7 +165,9 @@ private:
     std::vector<TileUi> _tiles;
     int _generation = 0;
     bool _pausedAll = false;
-    bool _mutedAll = true;
+    bool _mutedAll = false;
+    int _activeAudioSlot = -1;
+    int _muteEnforceLeft = 0;
     bool _closing = false;
     bool _closeReady = false;
 
@@ -173,6 +181,7 @@ private:
     D2D1_RECT_F _rcCountValue{};
     D2D1_RECT_F _rcCountPlus{};
     D2D1_RECT_F _rcKeepNext{};
+    D2D1_RECT_F _rcNextBatch{};
     D2D1_RECT_F _rcPlayPause{};
     D2D1_RECT_F _rcMute{};
     D2D1_RECT_F _rcStatusArea{};

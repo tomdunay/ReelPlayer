@@ -1928,6 +1928,7 @@ void MainWindow::applyTheme() {
 }
 
 void MainWindow::openFastCurate() {
+    if (_isPlaying && _engine.isActive()) _engine.pause();
     if (_fastCurate && _fastCurate->isOpen()) {
         _fastCurate->showAndFocus();
         return;
@@ -1963,6 +1964,16 @@ void MainWindow::openFastCurate() {
     });
     if (_fastCurate->create(_hwnd)) {
         _fastCurate->showAndFocus();
+        // Auto-open the directory of the video currently loaded in the player
+        auto cur = _playlist.current();
+        if (!cur || !cur->isFile()) cur = _engine.currentItem();
+        if (cur && cur->isFile()) {
+            std::error_code ec;
+            fs::path dir = fs::path(cur->location).parent_path();
+            if (!dir.empty() && fs::exists(dir, ec) && fs::is_directory(dir, ec)) {
+                _fastCurate->openFolder(dir.wstring());
+            }
+        }
     } else {
         _fastCurate.reset();
         showError(L"Could not open Fast Curate window");

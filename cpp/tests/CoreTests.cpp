@@ -250,24 +250,27 @@ int main() {
         CHECK(fs::path(session.slotPath(0)).filename() == L"clip1.mkv");
         CHECK(fs::path(session.slotPath(1)).filename() == L"clip2.mp4");
 
-        // Deleting slot 0 pulls clip3.mov into slot 0
-        auto rep1 = session.onSlotDeleted(0);
-        CHECK(fs::path(rep1).filename() == L"clip3.mov");
-        CHECK(fs::path(session.slotPath(0)).filename() == L"clip3.mov");
+        // Deleting slot 0 leaves slot 0 blank (does not pull next video automatically)
+        session.onSlotDeleted(0);
+        CHECK(session.slotPath(0).empty());
         CHECK(session.deletedCount() == 1);
-        CHECK(session.queuedCount() == 1);
+        CHECK(session.activeCount() == 1);
+        CHECK(session.queuedCount() == 2);
 
-        // Deleting slot 1 pulls clip10.mp4 into slot 1
-        auto rep2 = session.onSlotDeleted(1);
-        CHECK(fs::path(rep2).filename() == L"clip10.mp4");
+        // Batch advance (Next N): keeps remaining active video (clip2) and loads next 2 videos (clip3, clip10)
+        auto batch1 = session.advanceBatch();
+        CHECK(batch1.keptCount == 1);
+        CHECK(batch1.startSlots.size() == 2 && batch1.stopSlots.empty());
+        CHECK(fs::path(session.slotPath(0)).filename() == L"clip3.mov");
+        CHECK(fs::path(session.slotPath(1)).filename() == L"clip10.mp4");
         CHECK(session.queuedCount() == 0);
 
-        // Deleting slot 0 when queue is empty leaves slot 0 blank
-        auto rep3 = session.onSlotDeleted(0);
-        CHECK(rep3.empty());
-        CHECK(session.slotPath(0).empty());
-        CHECK(session.activeCount() == 1);
-        CHECK(session.remainingCount() == 1);
+        // Batch advance when queue is exhausted keeps both and clears all slots
+        auto batch2 = session.advanceBatch();
+        CHECK(batch2.keptCount == 2);
+        CHECK(batch2.startSlots.empty() && batch2.stopSlots.size() == 2);
+        CHECK(session.activeCount() == 0);
+        CHECK(session.remainingCount() == 0);
 
         // Dynamic resize: reload 4 videos with 2 slots, expand to 3, then shrink to 1
         session.load(dir.wstring(), vids, 2);
@@ -278,25 +281,27 @@ int main() {
         session.setSlotCount(1, started, stopped);
         CHECK(started.empty() && stopped.size() == 2);
         CHECK(session.queuedCount() == 3);
-        auto repAfterShrink = session.onSlotDeleted(0);
-        CHECK(fs::path(repAfterShrink).filename() == L"clip2.mp4");
+        session.onSlotDeleted(0);
+        CHECK(session.slotPath(0).empty());
+        auto batchAfterShrink = session.advanceBatch();
+        CHECK(batchAfterShrink.startSlots.size() == 1 && batchAfterShrink.startSlots[0] == 0);
+        CHECK(fs::path(session.slotPath(0)).filename() == L"clip2.mp4");
 
         // Keep & Next (advanceOldest): removes oldest video in grid without deleting and fills with next in line
         session.load(dir.wstring(), vids, 2); // slot0=clip1 (seq 1), slot1=clip2 (seq 2), queue=[clip3, clip10]
-        session.onSlotDeleted(0);             // slot0=clip3 (seq 3), slot1=clip2 (seq 2), queue=[clip10]
-        auto adv1 = session.advanceOldest();  // oldest is slot1 (clip2, seq 2) -> replaced by clip10 (seq 4)
-        CHECK(adv1.slotIndex == 1);
-        CHECK(fs::path(adv1.removedPath).filename() == L"clip2.mp4");
-        CHECK(fs::path(adv1.nextPath).filename() == L"clip10.mp4");
+        auto adv1 = session.advanceOldest();  // oldest is slot0 (clip1, seq 1) -> replaced by clip3 (seq 3)
+        CHECK(adv1.slotIndex == 0);
+        CHECK(fs::path(adv1.removedPath).filename() == L"clip1.mkv");
+        CHECK(fs::path(adv1.nextPath).filename() == L"clip3.mov");
         CHECK(session.keptCount() == 1);
-        CHECK(session.queuedCount() == 0);
+        CHECK(session.queuedCount() == 1);
 
-        auto adv2 = session.advanceOldest();  // oldest is now slot0 (clip3, seq 3) -> queue empty, becomes blank
-        CHECK(adv2.slotIndex == 0);
-        CHECK(fs::path(adv2.removedPath).filename() == L"clip3.mov");
-        CHECK(adv2.nextPath.empty());
-        CHECK(session.slotPath(0).empty());
+        auto adv2 = session.advanceOldest();  // oldest is now slot1 (clip2, seq 2) -> replaced by clip10 (seq 4)
+        CHECK(adv2.slotIndex == 1);
+        CHECK(fs::path(adv2.removedPath).filename() == L"clip2.mp4");
+        CHECK(fs::path(adv2.nextPath).filename() == L"clip10.mp4");
         CHECK(session.keptCount() == 2);
+        CHECK(session.queuedCount() == 0);
 
         fs::remove_all(dir);
     }

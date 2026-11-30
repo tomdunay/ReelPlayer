@@ -264,6 +264,9 @@ void FastCurateWindow::workerEnsureVlc() {
         "--no-stats",
         "--no-osd",
         "--no-sub-autodetect-file",
+        // DirectSound gives each libvlc_media_player_t an independent audio stream & volume/mute,
+        // whereas Windows MMDevice/WASAPI shares a single process-wide volume/mute across all players!
+        "--aout=directsound",
         "--avcodec-hw=" + hw,
         "--avcodec-threads=0",
         "--avcodec-fast",
@@ -317,6 +320,8 @@ void FastCurateWindow::workerPlaySlot(int slotIndex, HWND videoHwnd, const std::
     libvlc_audio_set_mute(mp, muted ? 1 : 0);
     libvlc_audio_set_volume(mp, muted ? 0 : 80);
     libvlc_media_player_play(mp);
+    libvlc_audio_set_mute(mp, muted ? 1 : 0);
+    libvlc_audio_set_volume(mp, muted ? 0 : 80);
     if (paused) libvlc_media_player_set_pause(mp, 1);
 
     _workerSlots[slotIndex].mp = mp;
@@ -424,20 +429,20 @@ void FastCurateWindow::loadFolder(const std::wstring& folder) {
     computeLayout(rc.right / scale, rc.bottom / scale);
     syncVideoChildWindows();
 
-    // Start playing the first N videos simultaneously
-    bool muted = _mutedAll;
+    // Start playing the first N videos simultaneously (all non-hovered slots muted)
     bool paused = _pausedAll;
     for (int i = 0; i < _session.slotCount(); ++i) {
         const auto& path = _session.slotPath(i);
         if (!path.empty()) {
             HWND vh = _tiles[i].videoHwnd;
+            bool muted = shouldSlotBeMuted(i);
             postWorker([this, i, vh, path, muted, paused] {
                 workerPlaySlot(i, vh, path, muted, paused);
             });
         }
     }
 
-    if (_mutedAll) SetTimer(_hwnd, TimerMuteEnforceId, 350, nullptr);
+    scheduleAudioEnforce();
     if (_session.totalInitial() == 0) {
         setStatusMessage(L"No video files found in this folder", true);
     } else {
@@ -467,19 +472,19 @@ void FastCurateWindow::changeSlotCount(int newCount) {
     computeLayout(rc.right / scale, rc.bottom / scale);
     syncVideoChildWindows();
 
-    bool muted = _mutedAll;
     bool paused = _pausedAll;
     for (int idx : startSlots) {
         const auto& path = _session.slotPath(idx);
         if (!path.empty() && idx < static_cast<int>(_tiles.size())) {
             _tiles[idx].deleting = false;
             HWND vh = _tiles[idx].videoHwnd;
+            bool muted = shouldSlotBeMuted(idx);
             postWorker([this, idx, vh, path, muted, paused] {
                 workerPlaySlot(idx, vh, path, muted, paused);
             });
         }
     }
-    if (_mutedAll && !startSlots.empty()) SetTimer(_hwnd, TimerMuteEnforceId, 350, nullptr);
+    if (!startSlots.empty()) scheduleAudioEnforce();
     redraw();
 }
 
@@ -536,17 +541,53 @@ void FastCurateWindow::advanceOldestVideo() {
     if (!res.nextPath.empty()) {
         HWND vh = _tiles[idx].videoHwnd;
         std::wstring nextPath = res.nextPath;
-        bool muted = _mutedAll;
+        bool muted = shouldSlotBeMuted(idx);
         bool paused = _pausedAll;
         postWorker([this, idx, vh, nextPath, muted, paused] {
             workerPlaySlot(idx, vh, nextPath, muted, paused);
         });
-        if (_mutedAll) SetTimer(_hwnd, TimerMuteEnforceId, 350, nullptr);
+        scheduleAudioEnforce();
     } else {
         postWorker([this, idx] { workerStopSlot(idx); });
     }
 
     setStatusMessage(L"Kept " + fs::path(res.removedPath).filename().wstring(), false);
+    redraw();
+}
+
+void FastCurateWindow::advanceNextBatch() {
+    if (!_session.hasFolder() || (_session.activeCount() == 0 && _session.queuedCount() == 0)) return;
+
+    auto res = _session.advanceBatch([this](int idx) {
+        return idx >= 0 && idx < static_cast<int>(_tiles.size()) && _tiles[idx].deleting;
+    });
+
+    hideTileBar();
+    for (int idx : res.stopSlots) {
+        postWorker([this, idx] { workerStopSlot(idx); });
+    }
+
+    syncVideoChildWindows();
+
+    bool paused = _pausedAll;
+    for (int idx : res.startSlots) {
+        if (idx < 0 || idx >= static_cast<int>(_tiles.size())) continue;
+        const std::wstring path = _session.slotPath(idx);
+        if (path.empty()) continue;
+        HWND vh = _tiles[idx].videoHwnd;
+        bool muted = shouldSlotBeMuted(idx);
+        postWorker([this, idx, vh, path, muted, paused] {
+            workerPlaySlot(idx, vh, path, muted, paused);
+        });
+    }
+    if (!res.startSlots.empty()) scheduleAudioEnforce();
+
+    if (!res.startSlots.empty()) {
+        int n = static_cast<int>(res.startSlots.size());
+        setStatusMessage(L"Loaded next " + std::to_wstring(n) + (n == 1 ? L" video" : L" videos"), false);
+    } else if (res.keptCount > 0) {
+        setStatusMessage(L"Kept remaining videos (queue complete)", false);
+    }
     redraw();
 }
 
@@ -561,17 +602,29 @@ void FastCurateWindow::togglePauseAll() {
     redraw();
 }
 
-void FastCurateWindow::toggleMuteAll() {
-    _mutedAll = !_mutedAll;
-    bool m = _mutedAll;
-    postWorker([this, m] {
-        for (auto& ws : _workerSlots) {
-            if (ws.mp) {
-                libvlc_audio_set_mute(ws.mp, m ? 1 : 0);
-                libvlc_audio_set_volume(ws.mp, m ? 0 : 80);
-            }
+void FastCurateWindow::scheduleAudioEnforce() {
+    if (!_hwnd) return;
+    _muteEnforceLeft = 5;
+    SetTimer(_hwnd, TimerMuteEnforceId, 180, nullptr);
+}
+
+void FastCurateWindow::syncSlotAudio() {
+    bool mutedAll = _mutedAll;
+    int activeSlot = _activeAudioSlot;
+    postWorker([this, mutedAll, activeSlot] {
+        for (int i = 0; i < static_cast<int>(_workerSlots.size()); ++i) {
+            auto* mp = _workerSlots[i].mp;
+            if (!mp) continue;
+            bool m = mutedAll || (i != activeSlot);
+            libvlc_audio_set_mute(mp, m ? 1 : 0);
+            libvlc_audio_set_volume(mp, m ? 0 : 80);
         }
     });
+}
+
+void FastCurateWindow::toggleMuteAll() {
+    _mutedAll = !_mutedAll;
+    syncSlotAudio();
     redraw();
 }
 
@@ -586,15 +639,19 @@ void FastCurateWindow::computeLayout(float w, float h) {
     _rcSelectFolder = D2D1::RectF(lx, top, lx + 124.0f, bot);
     lx += 134.0f;
 
-    // Right cluster: [Videos: - 4 +]  [Keep & Next]  [Pause All]  [Muted]
+    // Right cluster: [Videos: - 4 +]  [Keep & Next]  [Next N]  [Pause All]  [Mute]
     float rx = w - 12.0f;
-    const float muteW = 84.0f;
+    const float muteW = 74.0f;
     _rcMute = D2D1::RectF(rx - muteW, top, rx, bot);
     rx -= muteW + 8.0f;
 
-    const float ppW = 86.0f;
+    const float ppW = 84.0f;
     _rcPlayPause = D2D1::RectF(rx - ppW, top, rx, bot);
     rx -= ppW + 8.0f;
+
+    const float nbW = 84.0f;
+    _rcNextBatch = D2D1::RectF(rx - nbW, top, rx, bot);
+    rx -= nbW + 8.0f;
 
     const float knW = 104.0f;
     _rcKeepNext = D2D1::RectF(rx - knW, top, rx, bot);
@@ -677,6 +734,10 @@ void FastCurateWindow::hitTest(float x, float y, HoverTarget& outTarget, int& ou
     if (ptInRect(_rcCountPlus, x, y)) { outTarget = HoverTarget::CountPlus; return; }
     if (_session.hasFolder() && _session.activeCount() > 0 && ptInRect(_rcKeepNext, x, y)) {
         outTarget = HoverTarget::KeepNext;
+        return;
+    }
+    if (_session.hasFolder() && (_session.activeCount() > 0 || _session.queuedCount() > 0) && ptInRect(_rcNextBatch, x, y)) {
+        outTarget = HoverTarget::NextBatch;
         return;
     }
     if (ptInRect(_rcPlayPause, x, y)) { outTarget = HoverTarget::PlayPauseAll; return; }
@@ -795,9 +856,12 @@ void FastCurateWindow::paint() {
     drawPillButton(_rcCountPlus, L"+", _hoverTarget == HoverTarget::CountPlus, false);
 
     bool canAdvance = _session.hasFolder() && _session.activeCount() > 0;
-    drawPillButton(_rcKeepNext, L"Keep & Next \u2192", _hoverTarget == HoverTarget::KeepNext, canAdvance);
+    bool canBatch = _session.hasFolder() && (_session.activeCount() > 0 || _session.queuedCount() > 0);
+    drawPillButton(_rcKeepNext, L"Keep & Next", _hoverTarget == HoverTarget::KeepNext, false);
+    drawPillButton(_rcNextBatch, L"Next " + std::to_wstring(_session.slotCount()) + L" \u2192", _hoverTarget == HoverTarget::NextBatch, canBatch);
     drawPillButton(_rcPlayPause, _pausedAll ? L"Play All" : L"Pause All", _hoverTarget == HoverTarget::PlayPauseAll, false, _pausedAll);
-    drawPillButton(_rcMute, _mutedAll ? L"Muted" : L"Sound On", _hoverTarget == HoverTarget::MuteAll, false, !_mutedAll);
+    drawPillButton(_rcMute, _mutedAll ? L"Muted" : L"Mute", _hoverTarget == HoverTarget::MuteAll, false, _mutedAll);
+    (void)canAdvance;
 
     // Body: Empty state OR video grid
     if (!_session.hasFolder()) {
@@ -989,6 +1053,9 @@ LRESULT FastCurateWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 case HoverTarget::KeepNext:
                     advanceOldestVideo();
                     break;
+                case HoverTarget::NextBatch:
+                    advanceNextBatch();
+                    break;
                 case HoverTarget::PlayPauseAll:
                     togglePauseAll();
                     break;
@@ -1020,22 +1087,16 @@ LRESULT FastCurateWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_SPACE) { togglePauseAll(); return 0; }
             if (wp == 'M') { toggleMuteAll(); return 0; }
             if (wp == VK_RIGHT || wp == 'N') { advanceOldestVideo(); return 0; }
+            if (wp == VK_NEXT) { advanceNextBatch(); return 0; }
             if (ctrl && (wp == 'O' || wp == 'F')) { selectFolder(); return 0; }
             if (ctrl && wp == 'W') { beginAsyncClose(); return 0; }
             return 0;
         }
         case WM_TIMER:
             if (wp == TimerMuteEnforceId) {
-                KillTimer(_hwnd, TimerMuteEnforceId);
-                if (_mutedAll) {
-                    postWorker([this] {
-                        for (auto& ws : _workerSlots) {
-                            if (ws.mp) {
-                                libvlc_audio_set_mute(ws.mp, 1);
-                                libvlc_audio_set_volume(ws.mp, 0);
-                            }
-                        }
-                    });
+                syncSlotAudio();
+                if (--_muteEnforceLeft <= 0) {
+                    KillTimer(_hwnd, TimerMuteEnforceId);
                 }
                 return 0;
             }
@@ -1076,31 +1137,23 @@ LRESULT FastCurateWindow::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                     res->slotIndex >= 0 && res->slotIndex < static_cast<int>(_tiles.size())) {
                     _tiles[res->slotIndex].deleting = false;
                     if (res->success) {
-                        std::wstring nextPath = _session.onSlotDeleted(res->slotIndex);
+                        _session.onSlotDeleted(res->slotIndex);
+                        if (_barSlot == res->slotIndex) hideTileBar();
                         if (_cb.onFileDeleted) _cb.onFileDeleted(res->path);
                         syncVideoChildWindows();
-                        if (!nextPath.empty()) {
-                            int idx = res->slotIndex;
-                            HWND vh = _tiles[idx].videoHwnd;
-                            bool muted = _mutedAll;
-                            bool paused = _pausedAll;
-                            postWorker([this, idx, vh, nextPath, muted, paused] {
-                                workerPlaySlot(idx, vh, nextPath, muted, paused);
-                            });
-                            if (_mutedAll) SetTimer(_hwnd, TimerMuteEnforceId, 350, nullptr);
-                        }
                         setStatusMessage(L"Recycled " + fs::path(res->path).filename().wstring(), false);
                     } else {
                         // Restore playback on that slot if deletion failed (e.g., locked by another app)
                         int idx = res->slotIndex;
                         HWND vh = _tiles[idx].videoHwnd;
                         std::wstring curPath = _session.slotPath(idx);
-                        bool muted = _mutedAll;
+                        bool muted = shouldSlotBeMuted(idx);
                         bool paused = _pausedAll;
                         if (!curPath.empty()) {
                             postWorker([this, idx, vh, curPath, muted, paused] {
                                 workerPlaySlot(idx, vh, curPath, muted, paused);
                             });
+                            scheduleAudioEnforce();
                         }
                         setStatusMessage(L"Could not delete " + fs::path(res->path).filename().wstring() + L" (in use)", true);
                     }
@@ -1162,6 +1215,10 @@ void FastCurateWindow::redrawTileBar() {
 void FastCurateWindow::hideTileBar() {
     _barSlot = -1;
     _barHover = BarHover::None;
+    if (_activeAudioSlot != -1) {
+        _activeAudioSlot = -1;
+        syncSlotAudio();
+    }
     if (_barDragging) {
         _barDragging = false;
         if (GetCapture() == _tileBarHwnd) ReleaseCapture();
@@ -1280,6 +1337,10 @@ void FastCurateWindow::updateTileBarHover() {
     }
 
     bool slotChanged = (foundSlot != _barSlot);
+    if (foundSlot != _activeAudioSlot) {
+        _activeAudioSlot = foundSlot;
+        syncSlotAudio();
+    }
     if (slotChanged) {
         _barSlot = foundSlot;
         _barPosMs = 0;
@@ -1308,7 +1369,7 @@ void FastCurateWindow::seekSlot(int slotIndex, float frac) {
     _barLastSeekTick = GetTickCount64();
     redrawTileBar();
 
-    bool muted = _mutedAll;
+    bool muted = shouldSlotBeMuted(slotIndex);
     postWorker([this, slotIndex, frac, targetMs, muted] {
         if (slotIndex < 0 || slotIndex >= static_cast<int>(_workerSlots.size())) return;
         auto* mp = _workerSlots[slotIndex].mp;
@@ -1316,10 +1377,8 @@ void FastCurateWindow::seekSlot(int slotIndex, float frac) {
         libvlc_state_t st = libvlc_media_player_get_state(mp);
         if (st == libvlc_Stopped || st == libvlc_Ended || st == libvlc_NothingSpecial) {
             libvlc_media_player_play(mp);
-            if (muted) {
-                libvlc_audio_set_mute(mp, 1);
-                libvlc_audio_set_volume(mp, 0);
-            }
+            libvlc_audio_set_mute(mp, muted ? 1 : 0);
+            libvlc_audio_set_volume(mp, muted ? 0 : 80);
         }
         if (targetMs >= 0) {
             libvlc_media_player_set_time(mp, targetMs);
@@ -1327,7 +1386,7 @@ void FastCurateWindow::seekSlot(int slotIndex, float frac) {
             libvlc_media_player_set_position(mp, frac);
         }
     });
-    if (_mutedAll) SetTimer(_hwnd, TimerMuteEnforceId, 300, nullptr);
+    scheduleAudioEnforce();
 }
 
 void FastCurateWindow::playSlotPlayback(int slotIndex) {
@@ -1336,7 +1395,7 @@ void FastCurateWindow::playSlotPlayback(int slotIndex) {
     _barStopped = false;
     redrawTileBar();
 
-    bool muted = _mutedAll;
+    bool muted = shouldSlotBeMuted(slotIndex);
     postWorker([this, slotIndex, muted] {
         if (slotIndex < 0 || slotIndex >= static_cast<int>(_workerSlots.size())) return;
         auto* mp = _workerSlots[slotIndex].mp;
@@ -1347,12 +1406,10 @@ void FastCurateWindow::playSlotPlayback(int slotIndex) {
         } else if (st != libvlc_Playing) {
             libvlc_media_player_play(mp);
         }
-        if (muted) {
-            libvlc_audio_set_mute(mp, 1);
-            libvlc_audio_set_volume(mp, 0);
-        }
+        libvlc_audio_set_mute(mp, muted ? 1 : 0);
+        libvlc_audio_set_volume(mp, muted ? 0 : 80);
     });
-    if (_mutedAll) SetTimer(_hwnd, TimerMuteEnforceId, 300, nullptr);
+    scheduleAudioEnforce();
 }
 
 void FastCurateWindow::pauseSlotPlayback(int slotIndex) {
