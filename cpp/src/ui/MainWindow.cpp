@@ -31,7 +31,7 @@ enum CmdId : UINT {
     ID_VOL_UP, ID_VOL_DOWN, ID_MUTE,
     ID_FULLSCREEN, ID_MINI_PLAYER, ID_FIT_WINDOW, ID_FILE_BROWSER, ID_ALWAYS_ON_TOP, ID_ROTATE, ID_SNAPSHOT, ID_COPY_FRAME,
     ID_ADD_SUB, ID_SUB_DELAY_DOWN, ID_SUB_DELAY_UP, ID_SUB_SIZE_UP, ID_SUB_SIZE_DOWN, ID_SUB_APPEARANCE,
-    ID_EFFECTS, ID_SYNC, ID_MEDIA_INFO, ID_CODEC_INFO, ID_MESSAGES, ID_PREFERENCES,
+    ID_EFFECTS, ID_FAST_CURATE, ID_SYNC, ID_MEDIA_INFO, ID_CODEC_INFO, ID_MESSAGES, ID_PREFERENCES,
     ID_TOGGLE_PLAYLIST, ID_MINIMAL, ID_TOGGLE_STATUSBAR,
     ID_SHORTCUTS, ID_USER_GUIDE, ID_ABOUT,
     ID_SPEED_FASTER, ID_SPEED_NORMAL, ID_SPEED_SLOWER,
@@ -84,6 +84,10 @@ MainWindow::MainWindow(HINSTANCE hInst, D2DContext& d2d, SettingsService& settin
 }
 
 MainWindow::~MainWindow() {
+    if (_fastCurate) {
+        _fastCurate->closeNow();
+        _fastCurate.reset();
+    }
     _engine.onOpening = nullptr;
     _engine.onStateChanged = nullptr;
     _engine.onEndReached = nullptr;
@@ -500,6 +504,8 @@ void MainWindow::buildMenus() {
     addItem(mSub, ID_SUB_APPEARANCE, L"Subtitle &Appearance...");
 
     HMENU mTools = addSub(_mainMenu, L"T&ools");
+    addItem(mTools, ID_FAST_CURATE, L"&Fast Curate...\tCtrl+Shift+F");
+    addSep(mTools);
     addItem(mTools, ID_EFFECTS, L"&Effects and Filters...\tCtrl+E");
     addItem(mTools, ID_SYNC, L"&Track Synchronization...");
     addItem(mTools, ID_MEDIA_INFO, L"Media &Information...\tCtrl+I");
@@ -646,6 +652,7 @@ void MainWindow::showContextMenu(int screenX, int screenY) {
     AppendMenuW(cm, MF_STRING | (_abStartMs.has_value() ? MF_CHECKED : 0), ID_AB_LOOP, L"A-B Loop\tShift+L");
     AppendMenuW(cm, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(cm, MF_STRING, ID_OPEN_FILE, L"Open File...\tCtrl+O");
+    AppendMenuW(cm, MF_STRING, ID_FAST_CURATE, L"Fast Curate...\tCtrl+Shift+F");
     AppendMenuW(cm, MF_STRING, ID_EFFECTS, L"Effects and Filters...\tCtrl+E");
     AppendMenuW(cm, MF_STRING, ID_MEDIA_INFO, L"Media Information...\tCtrl+I");
     AppendMenuW(cm, MF_STRING, ID_PREFERENCES, L"Preferences...\tCtrl+P");
@@ -928,6 +935,7 @@ void MainWindow::runAction(const std::string& action) {
     } else if (action == "CycleSubtitle") cycleSubtitleTrack();
     else if (action == "SubDelayDown") { int64_t ms = _engine.spuDelayUs() / 1000 - 50; _engine.setSpuDelayUs(ms * 1000); showOsd(L"Subtitle delay: " + std::to_wstring(ms) + L" ms"); }
     else if (action == "SubDelayUp") { int64_t ms = _engine.spuDelayUs() / 1000 + 50; _engine.setSpuDelayUs(ms * 1000); showOsd(L"Subtitle delay: " + std::to_wstring(ms) + L" ms"); }
+    else if (action == "FastCurate") openFastCurate();
     else if (action == "Effects") {
         Dialogs::showEffects(_hwnd, _effects,
             [this] { _engine.applyEqualizer(_effects.eqEnabled, _effects.eqPreamp, _effects.eqBands); },
@@ -1915,7 +1923,50 @@ void MainWindow::applyTheme() {
     if (_menuBar) _menuBar->setDarkTheme(_darkTheme);
     if (_fileBrowser) _fileBrowser->setDarkTheme(_darkTheme);
     if (_fileBrowser2) _fileBrowser2->setDarkTheme(_darkTheme);
+    if (_fastCurate && _fastCurate->isOpen()) _fastCurate->setDarkTheme(_darkTheme);
     pushControlBarState();
+}
+
+void MainWindow::openFastCurate() {
+    if (_fastCurate && _fastCurate->isOpen()) {
+        _fastCurate->showAndFocus();
+        return;
+    }
+    _fastCurate = std::make_unique<FastCurateWindow>(_hInst, _d2d, _settings.current(), _darkTheme);
+    _fastCurate->setCallbacks({
+        [this](const std::wstring& path) {
+            if (_dockedBar) _dockedBar->cancelThumbnailWork();
+            if (_fullscreenBar) _fullscreenBar->cancelThumbnailWork();
+            auto cur = _playlist.current();
+            auto eng = _engine.currentItem();
+            bool matches = (cur && cur->isFile() && _wcsicmp(cur->location.c_str(), path.c_str()) == 0) ||
+                           (eng && eng->isFile() && _wcsicmp(eng->location.c_str(), path.c_str()) == 0);
+            if (matches) {
+                stopPlayback();
+                _engine.releaseMediaSync();
+            }
+        },
+        [this](const std::wstring& path) {
+            fs::path dir = fs::path(path).parent_path();
+            if (_fileBrowser && _showFileBrowser && !dir.empty()) _fileBrowser->reloadDirectoryNode(dir.wstring());
+            if (_fileBrowser2 && _showFileBrowser2 && !dir.empty()) _fileBrowser2->reloadDirectoryNode(dir.wstring());
+        },
+        [this](int count) {
+            _settings.current().fastCurateCount = count;
+            saveState();
+        },
+        [this](const std::wstring& folder) {
+            _settings.current().lastFolder = folder;
+            saveState();
+        },
+        nullptr
+    });
+    if (_fastCurate->create(_hwnd)) {
+        _fastCurate->showAndFocus();
+    } else {
+        _fastCurate.reset();
+        showError(L"Could not open Fast Curate window");
+    }
 }
 
 void MainWindow::updateWindowTitle() {
@@ -2508,6 +2559,7 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 case ID_SUB_SIZE_DOWN: runAction("SubSizeDown"); break;
                 case ID_SUB_APPEARANCE: runAction("SubAppearance"); break;
                 case ID_EFFECTS: runAction("Effects"); break;
+                case ID_FAST_CURATE: runAction("FastCurate"); break;
                 case ID_SYNC: runAction("Sync"); break;
                 case ID_MEDIA_INFO: runAction("MediaInfo"); break;
                 case ID_CODEC_INFO: runAction("CodecInfo"); break;

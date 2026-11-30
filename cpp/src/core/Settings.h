@@ -64,6 +64,7 @@ struct AppSettings {
     std::wstring fileBrowserSort = L"Name"; // Name | Size | Date
     bool fileBrowserSortAsc = true;
     std::wstring lastFolder;
+    int fastCurateCount = 4;
     std::vector<std::wstring> lastPlaylist;
     int lastPlaylistIndex = -1;
 

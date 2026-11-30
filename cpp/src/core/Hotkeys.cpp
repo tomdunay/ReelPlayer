@@ -58,6 +58,7 @@ const std::vector<HotkeyAction>& HotkeyActions::all() {
         { "OpenCapture", "Open capture device", { "Ctrl+C" } },
         { "JumpToTime", "Jump to time", { "Ctrl+T" } },
         { "Effects", "Effects and filters", { "Ctrl+E" } },
+        { "FastCurate", "Fast Curate (multi-video grid)", { "Ctrl+Shift+F" } },
         { "MediaInfo", "Media information", { "Ctrl+I" } },
         { "CodecInfo", "Codec information", { "Ctrl+J" } },
         { "Messages", "Messages", { "Ctrl+M" } },

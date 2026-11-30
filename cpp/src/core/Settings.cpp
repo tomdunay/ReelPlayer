@@ -137,6 +137,7 @@ AppSettings& SettingsService::load() {
         getWstr("FileBrowserSort", s.fileBrowserSort);
         getBool("FileBrowserSortAsc", s.fileBrowserSortAsc);
         getWstr("LastFolder", s.lastFolder);
+        getInt("FastCurateCount", s.fastCurateCount);
         if (j.contains("LastPlaylist") && j["LastPlaylist"].is_array()) {
             for (const auto& el : j["LastPlaylist"]) {
                 if (el.is_string()) s.lastPlaylist.push_back(toWide(el.get<std::string>()));
@@ -203,6 +204,7 @@ bool SettingsService::save() const {
         j["FileBrowserSort"] = toUtf8(s.fileBrowserSort);
         j["FileBrowserSortAsc"] = s.fileBrowserSortAsc;
         j["LastFolder"] = s.lastFolder.empty() ? json(nullptr) : json(toUtf8(s.lastFolder));
+        j["FastCurateCount"] = s.fastCurateCount;
         json lp = json::array();
         for (const auto& item : s.lastPlaylist) lp.push_back(toUtf8(item));
         j["LastPlaylist"] = lp;

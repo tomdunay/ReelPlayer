@@ -7,6 +7,7 @@
 #include "core/Settings.h"
 #include "ui/D2DControls.h"
 #include "ui/Dialogs.h"
+#include "ui/FastCurateWindow.h"
 #include "ui/FileBrowserPanel.h"
 #include "win/MediaControls.h"
 #include "win/WinInterop.h"
@@ -102,6 +103,7 @@ private:
     void stepSubtitleSize(int delta);
     void openSubtitleAppearance();
     void fitWindowToVideo(bool showFeedback = false);
+    void openFastCurate();
 
     // UI state
     void setFullscreen(bool on);
@@ -169,6 +171,7 @@ private:
     std::unique_ptr<D2DControlBar> _fullscreenBar;
     std::unique_ptr<D2DOverlay> _overlay;
     std::unique_ptr<D2DIdlePanel> _idlePanel;
+    std::unique_ptr<FastCurateWindow> _fastCurate;
 
     // Playback state
     bool _darkTheme = true;

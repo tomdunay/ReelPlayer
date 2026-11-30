@@ -26,6 +26,7 @@ add_library(reelplayer_core STATIC
     src/core/CommandLine.cpp
     src/core/SingleInstance.cpp
     src/core/PlayerService.cpp
+    src/core/FastCurateSession.cpp
 )
 target_include_directories(reelplayer_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -48,6 +49,7 @@ add_executable(ReelPlayer WIN32
     src/ui/FileBrowserPanel.cpp
     src/ui/MainWindow.cpp
     src/ui/Dialogs.cpp
+    src/ui/FastCurateWindow.cpp
     resources/app.rc
 )
 target_link_libraries(ReelPlayer PRIVATE

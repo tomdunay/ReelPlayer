@@ -1,4 +1,5 @@
 #include "core/CommandLine.h"
+#include "core/FastCurateSession.h"
 #include "core/Hotkeys.h"
 #include "core/MediaFiles.h"
 #include "core/MediaItem.h"
@@ -215,6 +216,88 @@ int main() {
         CHECK(MediaFiles::findSiblingMedia(f2, +1) == f10);
         CHECK(!MediaFiles::findSiblingMedia(f10, +1).has_value());
         CHECK(MediaFiles::findSiblingMedia(f10, -1) == f2);
+        fs::remove_all(dir);
+    }
+
+    // 9. FastCurateSession (alphabetical ordering, slot refill, blank exhaustion, live resize)
+    {
+        CHECK(FastCurateSession::computeGrid(1).cols == 1 && FastCurateSession::computeGrid(1).rows == 1);
+        CHECK(FastCurateSession::computeGrid(4).cols == 2 && FastCurateSession::computeGrid(4).rows == 2);
+        CHECK(FastCurateSession::computeGrid(6).cols == 3 && FastCurateSession::computeGrid(6).rows == 2);
+        CHECK(FastCurateSession::computeGrid(9).cols == 3 && FastCurateSession::computeGrid(9).rows == 3);
+
+        auto dir = makeTempDir();
+        std::ofstream(dir / L"clip10.mp4");
+        std::ofstream(dir / L"clip2.mp4");
+        std::ofstream(dir / L"clip1.mkv");
+        std::ofstream(dir / L"clip3.mov");
+        std::ofstream(dir / L"notes.txt");
+        std::ofstream(dir / L"song.mp3");
+
+        auto vids = FastCurateSession::enumerateVideos(dir.wstring());
+        CHECK(vids.size() == 4);
+        CHECK(fs::path(vids[0]).filename() == L"clip1.mkv");
+        CHECK(fs::path(vids[1]).filename() == L"clip2.mp4");
+        CHECK(fs::path(vids[2]).filename() == L"clip3.mov");
+        CHECK(fs::path(vids[3]).filename() == L"clip10.mp4");
+
+        FastCurateSession session;
+        session.load(dir.wstring(), vids, 2);
+        CHECK(session.slotCount() == 2);
+        CHECK(session.activeCount() == 2);
+        CHECK(session.queuedCount() == 2);
+        CHECK(session.remainingCount() == 4);
+        CHECK(fs::path(session.slotPath(0)).filename() == L"clip1.mkv");
+        CHECK(fs::path(session.slotPath(1)).filename() == L"clip2.mp4");
+
+        // Deleting slot 0 pulls clip3.mov into slot 0
+        auto rep1 = session.onSlotDeleted(0);
+        CHECK(fs::path(rep1).filename() == L"clip3.mov");
+        CHECK(fs::path(session.slotPath(0)).filename() == L"clip3.mov");
+        CHECK(session.deletedCount() == 1);
+        CHECK(session.queuedCount() == 1);
+
+        // Deleting slot 1 pulls clip10.mp4 into slot 1
+        auto rep2 = session.onSlotDeleted(1);
+        CHECK(fs::path(rep2).filename() == L"clip10.mp4");
+        CHECK(session.queuedCount() == 0);
+
+        // Deleting slot 0 when queue is empty leaves slot 0 blank
+        auto rep3 = session.onSlotDeleted(0);
+        CHECK(rep3.empty());
+        CHECK(session.slotPath(0).empty());
+        CHECK(session.activeCount() == 1);
+        CHECK(session.remainingCount() == 1);
+
+        // Dynamic resize: reload 4 videos with 2 slots, expand to 3, then shrink to 1
+        session.load(dir.wstring(), vids, 2);
+        std::vector<int> started, stopped;
+        session.setSlotCount(3, started, stopped);
+        CHECK(started.size() == 1 && started[0] == 2 && stopped.empty());
+        CHECK(fs::path(session.slotPath(2)).filename() == L"clip3.mov");
+        session.setSlotCount(1, started, stopped);
+        CHECK(started.empty() && stopped.size() == 2);
+        CHECK(session.queuedCount() == 3);
+        auto repAfterShrink = session.onSlotDeleted(0);
+        CHECK(fs::path(repAfterShrink).filename() == L"clip2.mp4");
+
+        // Keep & Next (advanceOldest): removes oldest video in grid without deleting and fills with next in line
+        session.load(dir.wstring(), vids, 2); // slot0=clip1 (seq 1), slot1=clip2 (seq 2), queue=[clip3, clip10]
+        session.onSlotDeleted(0);             // slot0=clip3 (seq 3), slot1=clip2 (seq 2), queue=[clip10]
+        auto adv1 = session.advanceOldest();  // oldest is slot1 (clip2, seq 2) -> replaced by clip10 (seq 4)
+        CHECK(adv1.slotIndex == 1);
+        CHECK(fs::path(adv1.removedPath).filename() == L"clip2.mp4");
+        CHECK(fs::path(adv1.nextPath).filename() == L"clip10.mp4");
+        CHECK(session.keptCount() == 1);
+        CHECK(session.queuedCount() == 0);
+
+        auto adv2 = session.advanceOldest();  // oldest is now slot0 (clip3, seq 3) -> queue empty, becomes blank
+        CHECK(adv2.slotIndex == 0);
+        CHECK(fs::path(adv2.removedPath).filename() == L"clip3.mov");
+        CHECK(adv2.nextPath.empty());
+        CHECK(session.slotPath(0).empty());
+        CHECK(session.keptCount() == 2);
+
         fs::remove_all(dir);
     }
 
