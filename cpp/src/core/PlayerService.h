@@ -126,6 +126,7 @@ public:
     void open(const MediaItemPtr& item, int64_t startMs = 0, const std::vector<std::string>& extraOptions = {});
     void stop();
     void stopKeepItem();
+    void releaseMediaSync();
     void pause();
     void resume();
     void setTimeMs(int64_t ms, bool asyncCoalesced = false);

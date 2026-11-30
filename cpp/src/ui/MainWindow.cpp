@@ -173,9 +173,15 @@ bool MainWindow::create() {
             openItems({ std::make_shared<MediaItem>(path) }, true);
         },
         [this](const std::wstring& path) {
-            if (auto cur = _playlist.current(); cur && cur->isFile() && _wcsicmp(cur->location.c_str(), path.c_str()) == 0) {
+            if (_dockedBar) _dockedBar->cancelThumbnailWork();
+            if (_fullscreenBar) _fullscreenBar->cancelThumbnailWork();
+            auto cur = _playlist.current();
+            auto eng = _engine.currentItem();
+            bool matches = (cur && cur->isFile() && _wcsicmp(cur->location.c_str(), path.c_str()) == 0) ||
+                           (eng && eng->isFile() && _wcsicmp(eng->location.c_str(), path.c_str()) == 0);
+            if (matches) {
                 stopPlayback();
-                Sleep(140);
+                _engine.releaseMediaSync();
             }
         },
         [this](const std::wstring& path) {
@@ -183,6 +189,9 @@ bool MainWindow::create() {
         },
         [this](const std::wstring& /*oldPath*/, const std::wstring& newPath) {
             fs::path np(newPath);
+            if (_fileBrowser2 && _showFileBrowser2) {
+                _fileBrowser2->reloadDirectoryNode(np.parent_path().wstring());
+            }
             std::wstring destName = np.parent_path().filename().wstring();
             if (destName.empty()) destName = np.parent_path().wstring();
             showOsd(L"Moved " + np.filename().wstring() + L" to " + destName);
@@ -217,6 +226,9 @@ bool MainWindow::create() {
             saveState();
         },
         [this]() {
+            setFileBrowser2(!_showFileBrowser2);
+        },
+        [this]() {
             setFileBrowser(false);
         }
     });
@@ -226,6 +238,68 @@ bool MainWindow::create() {
         else if (s.fileBrowserSort == L"Date") sm = FileSortMode::DateCreated;
         _fileBrowser->setSort(sm, s.fileBrowserSortAsc);
     }
+
+    // Secondary File Browser pane (dual-pane file organizer; opens any directory on the machine)
+    _fileBrowser2 = std::make_unique<FileBrowserPanel>(_d2d);
+    _fileBrowser2->create(_hwnd, _hInst);
+    _fileBrowser2->setDualPaneButtonVisible(false);
+    _fileBrowser2->setCallbacks({
+        [this](const std::wstring& path) {
+            _suppressBrowser1Sync = true;
+            openItems({ std::make_shared<MediaItem>(path) }, true);
+            _suppressBrowser1Sync = false;
+        },
+        [this](const std::wstring& path) {
+            if (_dockedBar) _dockedBar->cancelThumbnailWork();
+            if (_fullscreenBar) _fullscreenBar->cancelThumbnailWork();
+            auto cur = _playlist.current();
+            auto eng = _engine.currentItem();
+            bool matches = (cur && cur->isFile() && _wcsicmp(cur->location.c_str(), path.c_str()) == 0) ||
+                           (eng && eng->isFile() && _wcsicmp(eng->location.c_str(), path.c_str()) == 0);
+            if (matches) {
+                stopPlayback();
+                _engine.releaseMediaSync();
+            }
+        },
+        [this](const std::wstring& path) {
+            showOsd(L"Moved to Recycle Bin: " + fs::path(path).filename().wstring());
+        },
+        [this](const std::wstring& /*oldPath*/, const std::wstring& newPath) {
+            fs::path np(newPath);
+            if (_fileBrowser && _showFileBrowser) {
+                _fileBrowser->reloadDirectoryNode(np.parent_path().wstring());
+            }
+            std::wstring destName = np.parent_path().filename().wstring();
+            if (destName.empty()) destName = np.parent_path().wstring();
+            showOsd(L"Moved " + np.filename().wstring() + L" to " + destName);
+        },
+        [this](const std::wstring& oldPath, const std::wstring& newPath) {
+            if (auto cur = _playlist.current(); cur && cur->isFile() && _wcsicmp(cur->location.c_str(), oldPath.c_str()) == 0) {
+                cur->location = newPath;
+                cur->title = fs::path(newPath).filename().wstring();
+                _title = cur->title;
+                updateWindowTitle();
+            }
+            showOsd(L"Renamed to " + fs::path(newPath).filename().wstring());
+        },
+        nullptr,
+        [this](const std::wstring& path) -> std::optional<float> {
+            if (auto p = _resume.progressFor(path)) {
+                return p->watched ? 1.0f : p->fraction;
+            }
+            return std::nullopt;
+        },
+        nullptr,
+        [this](int newWidthDip) {
+            _fileBrowser2Width = static_cast<double>(newWidthDip);
+            layoutChildren();
+        },
+        nullptr,
+        nullptr,
+        [this]() {
+            setFileBrowser2(false);
+        }
+    });
 
     // Clipping viewport + scalable video host child HWND (enables smooth Ctrl+wheel zoom & drag pan)
     _videoViewport = CreateWindowExW(0, L"ReelVideoViewport", L"",
@@ -585,20 +659,39 @@ void MainWindow::layoutChildren() {
     int barH = (_isFullscreen || _isMiniPlayer) ? 0 : static_cast<int>(std::lround(D2DControlBar::BarHeight * scale));
     int browserFullW = 0;
     int browserVisW = 0;
+    int browser2W = 0;
     const bool allowBrowser = _fileBrowser && !_isFullscreen && !_isMiniPlayer && !_isMinimal;
     if (allowBrowser && (_showFileBrowser || _browserAnimProgress > 0.001f)) {
         int desired = static_cast<int>(std::lround(
             std::clamp(_settings.current().fileBrowserWidth,
                        static_cast<double>(FileBrowserPanel::MinWidthDip),
                        static_cast<double>(FileBrowserPanel::MaxWidthDip)) * scale));
-        int maxAllowed = std::max(0, w - static_cast<int>(std::lround(240.0f * scale)));
-        browserFullW = std::min(desired, maxAllowed);
-        browserVisW = static_cast<int>(std::lround(static_cast<double>(browserFullW) * _browserAnimProgress));
+        int minVid = static_cast<int>(std::lround(200.0f * scale));
+        int maxTotal = std::max(0, w - minVid);
+        if (_fileBrowser2 && _showFileBrowser2 && _showFileBrowser) {
+            int desired2 = static_cast<int>(std::lround(
+                std::clamp(_fileBrowser2Width,
+                           static_cast<double>(FileBrowserPanel::MinWidthDip),
+                           static_cast<double>(FileBrowserPanel::MaxWidthDip)) * scale));
+            if (desired + desired2 > maxTotal && desired + desired2 > 0) {
+                double ratio = static_cast<double>(maxTotal) / static_cast<double>(desired + desired2);
+                desired = static_cast<int>(std::floor(desired * ratio));
+                desired2 = std::max(0, maxTotal - desired);
+            }
+            browserFullW = desired;
+            browserVisW = static_cast<int>(std::lround(static_cast<double>(browserFullW) * _browserAnimProgress));
+            browser2W = static_cast<int>(std::lround(static_cast<double>(desired2) * _browserAnimProgress));
+        } else {
+            int maxAllowed = std::max(0, w - static_cast<int>(std::lround(240.0f * scale)));
+            browserFullW = std::min(desired, maxAllowed);
+            browserVisW = static_cast<int>(std::lround(static_cast<double>(browserFullW) * _browserAnimProgress));
+        }
     }
-    int vidW = std::max<int>(1, w - browserVisW);
+    int totalBrowserW = browserVisW + browser2W;
+    int vidW = std::max<int>(1, w - totalBrowserW);
     int vidH = std::max<int>(1, h - menuH - barH);
 
-    HDWP dwp = BeginDeferWindowPos(5);
+    HDWP dwp = BeginDeferWindowPos(6);
     auto placeChild = [&](HWND child, int x, int y, int cw, int ch, bool visible) {
         if (!child) return;
         UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
@@ -617,15 +710,19 @@ void MainWindow::layoutChildren() {
         int panelX = browserVisW - browserFullW;
         placeChild(_fileBrowser->hwnd(), panelX, menuH, std::max(1, browserFullW), std::max<int>(1, h - menuH), showPanel);
     }
+    if (_fileBrowser2) {
+        bool showPanel2 = (_showFileBrowser2 && allowBrowser && browser2W > 0);
+        placeChild(_fileBrowser2->hwnd(), browserVisW, menuH, std::max(1, browser2W), std::max<int>(1, h - menuH), showPanel2);
+    }
     if (_dockedBar) {
         bool showBar = !(_isFullscreen || _isMiniPlayer);
-        placeChild(_dockedBar->hwnd(), browserVisW, menuH + vidH, vidW, std::max(1, barH), showBar);
+        placeChild(_dockedBar->hwnd(), totalBrowserW, menuH + vidH, vidW, std::max(1, barH), showBar);
     }
     if (_videoViewport) {
-        placeChild(_videoViewport, browserVisW, menuH, vidW, vidH, true);
+        placeChild(_videoViewport, totalBrowserW, menuH, vidW, vidH, true);
     }
     if (_idlePanel) {
-        placeChild(_idlePanel->hwnd(), browserVisW, menuH, vidW, vidH, _isIdle);
+        placeChild(_idlePanel->hwnd(), totalBrowserW, menuH, vidW, vidH, _isIdle);
     }
     if (dwp) EndDeferWindowPos(dwp);
     updateVideoTransform();
@@ -906,7 +1003,8 @@ void MainWindow::playItem(const MediaItemPtr& item, int64_t startMs, bool offerR
     _fittedForCurrentMedia = false;
     _restart.reset();
     if (_fileBrowser) _fileBrowser->setActiveFile(item->isFile() ? item->location : L"");
-    if (item->isFile()) {
+    if (_fileBrowser2) _fileBrowser2->setActiveFile(item->isFile() ? item->location : L"");
+    if (item->isFile() && !_suppressBrowser1Sync) {
         fs::path p(item->location);
         if (p.has_parent_path()) {
             std::wstring dir = p.parent_path().wstring();
@@ -1598,6 +1696,10 @@ void MainWindow::setFileBrowser(bool on, bool animate) {
     if (on && _isMinimal) _isMinimal = false;
     _showFileBrowser = on;
     _settings.current().showFileBrowser = on;
+    if (!on && _showFileBrowser2) {
+        _showFileBrowser2 = false;
+        if (_fileBrowser) _fileBrowser->setDualPaneTarget(false);
+    }
     if (_menuBar) _menuBar->setSidebarActive(on);
     if (on && _fileBrowser) {
         std::wstring dir = _settings.current().fileBrowserDir;
@@ -1642,6 +1744,25 @@ void MainWindow::setFileBrowser(bool on, bool animate) {
     saveState();
 }
 
+void MainWindow::setFileBrowser2(bool on) {
+    if (on && !_showFileBrowser) setFileBrowser(true, false);
+    _showFileBrowser2 = on;
+    if (_fileBrowser) {
+        if (on) {
+            _fileBrowser->setDualPaneTarget(true, [this]() {
+                return _fileBrowser2 ? _fileBrowser2->currentDirectory() : L"";
+            });
+        } else {
+            _fileBrowser->setDualPaneTarget(false);
+        }
+    }
+    if (on && _fileBrowser2) {
+        if (auto cur = _playlist.current(); cur && cur->isFile()) _fileBrowser2->setActiveFile(cur->location);
+        if (_fileBrowser2->currentDirectory().empty()) _fileBrowser2->refresh(); // opens "This PC" (all drives)
+    }
+    layoutChildren();
+}
+
 void MainWindow::tickFileBrowserAnim() {
     if (!_browserAnimActive) return;
     LARGE_INTEGER now{};
@@ -1674,6 +1795,7 @@ void MainWindow::applyTheme() {
     WinInterop::setDarkTitleBar(_hwnd, _darkTheme);
     if (_menuBar) _menuBar->setDarkTheme(_darkTheme);
     if (_fileBrowser) _fileBrowser->setDarkTheme(_darkTheme);
+    if (_fileBrowser2) _fileBrowser2->setDarkTheme(_darkTheme);
     pushControlBarState();
 }
 
@@ -1853,6 +1975,7 @@ void MainWindow::onEndReached() {
         _resume.update(cur->location, len, len);
         saveState();
         if (_fileBrowser) _fileBrowser->refreshVisuals();
+        if (_fileBrowser2) _fileBrowser2->refreshVisuals();
     }
     if (auto next = _playlist.peekNext(false)) {
         playItem(next);

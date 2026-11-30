@@ -366,6 +366,23 @@ void PlayerService::stopKeepItem() {
     });
 }
 
+void PlayerService::releaseMediaSync() {
+    {
+        std::lock_guard lk(_itemMtx);
+        _currentItem = nullptr;
+    }
+    auto prom = std::make_shared<std::promise<void>>();
+    auto fut = prom->get_future();
+    post([this, prom] {
+        if (auto* mp = _mp.load()) {
+            libvlc_media_player_stop(mp);
+            libvlc_media_player_set_media(mp, nullptr);
+        }
+        prom->set_value();
+    });
+    fut.wait_for(std::chrono::milliseconds(1500));
+}
+
 void PlayerService::pause() {
     post([this] {
         if (auto* mp = _mp.load()) libvlc_media_player_set_pause(mp, 1);

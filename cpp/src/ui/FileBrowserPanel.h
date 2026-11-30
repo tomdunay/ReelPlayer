@@ -23,6 +23,7 @@ struct FileBrowserCallbacks {
     std::function<void(const std::wstring&)> onDirectoryChanged;
     std::function<void(int)> onWidthChanged; // new width in DIPs
     std::function<void(FileSortMode, bool)> onSortChanged;
+    std::function<void()> onToggleDualPane;
     std::function<void()> onCloseRequested;
 };
 
@@ -46,8 +47,11 @@ public:
     void setSort(FileSortMode mode, bool ascending);
     void setRecentMoveDirs(const std::vector<std::wstring>& dirs);
     void setActiveFile(const std::wstring& path);
+    void setDualPaneButtonVisible(bool visible);
+    void setDualPaneTarget(bool active, std::function<std::wstring()> getTargetDir = nullptr);
     void openDirectory(const std::wstring& dir);
     void refresh();
+    void reloadDirectoryNode(const std::wstring& dir);
     void focusSearch();
     void refreshVisuals() { redraw(); }
     const std::wstring& currentDirectory() const { return _currentDir; }
@@ -123,6 +127,7 @@ private:
     void drawChevron(ID2D1SolidColorBrush* br, float cx, float cy, float angleDeg, float alpha);
     int hitTestRow(float y) const;
     D2D1_RECT_F deleteBtnRectForRow(const FlatRow& row, float innerW) const;
+    D2D1_RECT_F moveArrowRectForRow(const FlatRow& row, float innerW) const;
     void clampScroll();
 
     D2DContext& _ctx;
@@ -148,8 +153,14 @@ private:
     float _mouseY = -1.0f;
     int _hoverRow = -1;
     bool _hoverDeleteBtn = false;
+    bool _hoverMoveArrow = false;
     int _hoverHeaderBtn = -1;
     Node* _selectedNode = nullptr;
+
+    bool _showDualPaneBtn = true;
+    bool _dualPaneActive = false;
+    bool _movingFile = false;
+    std::function<std::wstring()> _getDualPaneTargetDir;
 
     float _scrollY = 0.0f;
     float _targetScrollY = 0.0f;

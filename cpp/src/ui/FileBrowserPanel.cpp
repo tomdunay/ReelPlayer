@@ -29,6 +29,7 @@ constexpr int BTN_SORT    = 3;
 constexpr int BTN_REFRESH = 4;
 constexpr int BTN_CLOSE   = 5;
 constexpr int BTN_SEARCH  = 6;
+constexpr int BTN_DUAL    = 7;
 
 constexpr UINT IDC_FILTER_EDIT      = 901;
 constexpr UINT CTX_PLAY             = 601;
@@ -254,6 +255,32 @@ void FileBrowserPanel::setActiveFile(const std::wstring& path) {
     if (_activeFile == path) return;
     _activeFile = path;
     redraw();
+}
+
+void FileBrowserPanel::setDualPaneButtonVisible(bool visible) {
+    _showDualPaneBtn = visible;
+    redraw();
+}
+
+void FileBrowserPanel::setDualPaneTarget(bool active, std::function<std::wstring()> getTargetDir) {
+    _dualPaneActive = active;
+    _getDualPaneTargetDir = std::move(getTargetDir);
+    _hoverMoveArrow = false;
+    redraw();
+}
+
+void FileBrowserPanel::reloadDirectoryNode(const std::wstring& dir) {
+    if (!_root || dir.empty()) return;
+    std::wstring norm = normalizeDirPath(dir);
+    if (Node* n = findDirNode(_root.get(), norm)) {
+        bool wasExpanded = n->expanded;
+        n->loaded = false;
+        loadChildren(n);
+        n->expanded = wasExpanded;
+        rebuildFlatRows();
+        clampScroll();
+        redraw();
+    }
 }
 
 void FileBrowserPanel::ensureTarget() {
@@ -823,7 +850,10 @@ FileBrowserPanel::Node* FileBrowserPanel::findDirNode(Node* cur, const std::wstr
 }
 
 void FileBrowserPanel::moveNodeToDirectory(Node* node, const std::wstring& destDir) {
-    if (!node || node->isDir || destDir.empty()) return;
+    if (!node || node->isDir || destDir.empty() || _movingFile) return;
+    _movingFile = true;
+    struct MoveGuard { bool& f; ~MoveGuard() { f = false; } } guard{ _movingFile };
+
     HWND owner = _parent ? _parent : _hwnd;
     std::wstring srcPath = node->path;
     std::wstring name = node->name;
@@ -853,14 +883,41 @@ void FileBrowserPanel::moveNodeToDirectory(Node* node, const std::wstring& destD
         }
     }
 
-    // Release file handle if this video is currently playing
+    // Release file handle if this video is currently playing or being pre-warmed by ffmpeg
     if (_cb.onBeforeDelete) _cb.onBeforeDelete(srcPath);
+
+    // Wait briefly until Windows confirms exclusive delete access on the source file so a cross-drive
+    // copy never runs to 100% only to fail & roll back at the end due to a lingering handle.
+    bool unlocked = false;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        HANDLE hTest = CreateFileW(srcPath.c_str(), DELETE | GENERIC_READ, 0, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hTest != INVALID_HANDLE_VALUE) {
+            CloseHandle(hTest);
+            unlocked = true;
+            break;
+        }
+        Sleep(30);
+    }
+    if (!unlocked) {
+        MessageBoxW(owner,
+                    L"Could not move the file because it is currently in use by another program.",
+                    L"Move Video File", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    // Clear read-only attribute on source if set so cross-drive deletion never fails
+    DWORD srcAttrs = GetFileAttributesW(srcPath.c_str());
+    if (srcAttrs != INVALID_FILE_ATTRIBUTES && (srcAttrs & FILE_ATTRIBUTE_READONLY)) {
+        SetFileAttributesW(srcPath.c_str(), srcAttrs & ~FILE_ATTRIBUTE_READONLY);
+    }
 
     std::wstring fromDoubleNull = srcPath;
     fromDoubleNull.push_back(L'\0');
     fromDoubleNull.push_back(L'\0');
 
-    std::wstring toDoubleNull = dstPath;
+    // Pass destination DIRECTORY path (normDest) to SHFileOperationW(FO_MOVE)
+    std::wstring toDoubleNull = normDest;
     toDoubleNull.push_back(L'\0');
     toDoubleNull.push_back(L'\0');
 
@@ -877,25 +934,12 @@ void FileBrowserPanel::moveNodeToDirectory(Node* node, const std::wstring& destD
         return;
     }
 
-    bool moved = (res == 0);
-    if (!moved) {
-        // Retry once via MoveFileExW (handles brief sharing violations after stopping playback
-        // and explicitly copies + deletes source across different drives).
-        Sleep(150);
-        moved = MoveFileExW(srcPath.c_str(), dstPath.c_str(),
-                            MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING) != 0;
-    }
-
+    bool moved = (res == 0) && fs::exists(dstFsPath, ec);
     if (moved) {
         // Guarantee original file is removed even across different drives/attributes.
-        if (fs::exists(fs::path(srcPath), ec) && fs::exists(dstFsPath, ec)) {
-            DWORD attrs = GetFileAttributesW(srcPath.c_str());
-            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
-                SetFileAttributesW(srcPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
-            }
+        if (fs::exists(fs::path(srcPath), ec)) {
             DeleteFileW(srcPath.c_str());
         }
-
         if (fs::exists(fs::path(srcPath), ec)) {
             MessageBoxW(owner,
                         L"The file was copied to the destination, but the original file could not be deleted because it is in use.",
@@ -993,6 +1037,7 @@ void FileBrowserPanel::computeHeaderLayout(float innerW) {
         rx -= 2.0f;
     };
     push(BTN_CLOSE,   L"\uE711", L"Close");
+    if (_showDualPaneBtn) push(BTN_DUAL, L"", L"Second File Browser Pane");
     push(BTN_REFRESH, L"\uE72C", L"Refresh");
     push(BTN_SORT,    L"\uE8CB", L"Sort");
     push(BTN_SEARCH,  L"\uE721", L"Filter (Ctrl+F)");
@@ -1010,10 +1055,17 @@ int FileBrowserPanel::hitTestRow(float y) const {
     return -1;
 }
 
-D2D1_RECT_F FileBrowserPanel::deleteBtnRectForRow(const FlatRow& row, float innerW) const {
+D2D1_RECT_F FileBrowserPanel::moveArrowRectForRow(const FlatRow& row, float innerW) const {
     float top = listTop() + row.y - _scrollY;
     float cy = top + row.height * 0.5f;
     return D2D1::RectF(innerW - 32.0f, cy - 11.0f, innerW - 10.0f, cy + 11.0f);
+}
+
+D2D1_RECT_F FileBrowserPanel::deleteBtnRectForRow(const FlatRow& row, float innerW) const {
+    float top = listTop() + row.y - _scrollY;
+    float cy = top + row.height * 0.5f;
+    float rx = _dualPaneActive ? (innerW - 34.0f) : (innerW - 10.0f);
+    return D2D1::RectF(rx - 22.0f, cy - 11.0f, rx, cy + 11.0f);
 }
 
 void FileBrowserPanel::drawChevron(ID2D1SolidColorBrush* br, float cx, float cy, float angleDeg, float alpha) {
@@ -1148,14 +1200,27 @@ void FileBrowserPanel::paint() {
     for (int i = 0; i < static_cast<int>(_headerBtns.size()); ++i) {
         const auto& b = _headerBtns[i];
         bool hov = (i == _hoverHeaderBtn);
-        bool activeBtn = (b.id == BTN_SEARCH && _filterVisible);
+        bool activeBtn = (b.id == BTN_SEARCH && _filterVisible) || (b.id == BTN_DUAL && _dualPaneActive);
         if (hov || activeBtn) {
             br->SetColor(activeBtn ? rgba(0x14B8A6, hov ? 0.24f : 0.14f)
                                    : (_dark ? rgba(0xFFFFFF, 0.12f) : rgba(0x000000, 0.08f)));
             _rt->FillRoundedRectangle(D2D1::RoundedRect(b.rc, 5.0f, 5.0f), br);
         }
         br->SetColor(activeBtn ? tealBright : (hov ? fgCol : mutedCol));
-        _rt->DrawText(b.glyph, 1, _ctx.fontIconSmall, b.rc, br);
+        if (b.id == BTN_DUAL) {
+            // Crisp vector dual-pane icon (two side-by-side panes; right pane fills when active)
+            float cx = (b.rc.left + b.rc.right) * 0.5f;
+            float cy = (b.rc.top + b.rc.bottom) * 0.5f;
+            D2D1_RECT_F frame = D2D1::RectF(cx - 6.5f, cy - 5.0f, cx + 6.5f, cy + 5.0f);
+            if (_dualPaneActive) {
+                _rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + 0.5f, frame.top + 0.5f, frame.right - 0.5f, frame.bottom - 0.5f), 1.4f, 1.4f), br);
+                _rt->FillRectangle(D2D1::RectF(cx + 0.5f, frame.top + 0.5f, cx + 2.5f, frame.bottom - 0.5f), br);
+            }
+            _rt->DrawRoundedRectangle(D2D1::RoundedRect(frame, 1.8f, 1.8f), br, 1.25f);
+            _rt->DrawLine(D2D1::Point2F(cx + 0.2f, frame.top + 0.4f), D2D1::Point2F(cx + 0.2f, frame.bottom - 0.4f), br, 1.2f);
+        } else {
+            _rt->DrawText(b.glyph, 1, _ctx.fontIconSmall, b.rc, br);
+        }
     }
 
     // 1b. Inline Filter / Search Bar (when visible)
@@ -1278,6 +1343,26 @@ void FileBrowserPanel::paint() {
             float textX = x + 34.0f;
             float rightPad = innerW - 12.0f;
 
+            // When dual-pane is open, draw an always-visible right-pointing arrow on every file to move it to Pane 2
+            if (_dualPaneActive && row.height >= 20.0f) {
+                D2D1_RECT_F arrRc = moveArrowRectForRow(row, innerW);
+                bool arrHov = isHovered && _hoverMoveArrow;
+                if (arrHov) {
+                    br->SetColor(rgba(0x14B8A6, 0.28f * a));
+                    _rt->FillRoundedRectangle(D2D1::RoundedRect(arrRc, 5.0f, 5.0f), br);
+                } else {
+                    br->SetColor(_dark ? rgba(0xFFFFFF, 0.06f * a) : rgba(0x000000, 0.06f * a));
+                    _rt->FillRoundedRectangle(D2D1::RoundedRect(arrRc, 5.0f, 5.0f), br);
+                }
+                br->SetColor(arrHov ? tealBright : (_dark ? rgba(0x2DD4BF, 0.85f * a) : rgba(0x0D9488, 0.90f * a)));
+                float acx = (arrRc.left + arrRc.right) * 0.5f;
+                float acy = (arrRc.top + arrRc.bottom) * 0.5f;
+                _rt->DrawLine(D2D1::Point2F(acx - 4.5f, acy), D2D1::Point2F(acx + 4.0f, acy), br, 1.5f);
+                _rt->DrawLine(D2D1::Point2F(acx + 0.8f, acy - 3.3f), D2D1::Point2F(acx + 4.3f, acy), br, 1.5f);
+                _rt->DrawLine(D2D1::Point2F(acx + 0.8f, acy + 3.3f), D2D1::Point2F(acx + 4.3f, acy), br, 1.5f);
+                rightPad = arrRc.left - 4.0f;
+            }
+
             // Show inline Delete icon button on hover, otherwise show crisp format badge (MP4 / MKV)
             if (isHovered && row.height >= 24.0f) {
                 D2D1_RECT_F delRc = deleteBtnRectForRow(row, innerW);
@@ -1288,9 +1373,9 @@ void FileBrowserPanel::paint() {
                 br->SetColor(_hoverDeleteBtn ? rgba(0xF87171, a) : rgba(0xA1A1AA, a));
                 _rt->DrawText(L"\uE74D", 1, _ctx.fontIconSmall, delRc, br);
                 rightPad = delRc.left - 4.0f;
-            } else if (!n->extBadge.empty() && innerW > 220.0f) {
+            } else if (!n->extBadge.empty() && rightPad - textX > 110.0f) {
                 float badgeW = 34.0f;
-                D2D1_RECT_F brc = D2D1::RectF(innerW - 12.0f - badgeW, cy - 8.5f, innerW - 12.0f, cy + 8.5f);
+                D2D1_RECT_F brc = D2D1::RectF(rightPad - badgeW, cy - 8.5f, rightPad, cy + 8.5f);
                 br->SetColor(isPlaying ? rgba(0x14B8A6, 0.28f * a) : (_dark ? rgba(0xFFFFFF, 0.06f * a) : rgba(0x000000, 0.06f * a)));
                 _rt->FillRoundedRectangle(D2D1::RoundedRect(brc, 4.0f, 4.0f), br);
                 br->SetColor(isPlaying ? tealBright : mutedCol);
@@ -1464,25 +1549,34 @@ LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
             _hoverHeaderBtn = -1;
             _hoverRow = -1;
             _hoverDeleteBtn = false;
+            _hoverMoveArrow = false;
+            _hoverFilterClear = false;
 
             if (!_splitterHover) {
                 if (_mouseY < kHeaderH) {
                     for (int i = 0; i < static_cast<int>(_headerBtns.size()); ++i) {
                         if (ptInRect(_headerBtns[i].rc, _mouseX, _mouseY)) { _hoverHeaderBtn = i; break; }
                     }
+                } else if (_filterVisible && _mouseY < listTop()) {
+                    _hoverFilterClear = !_filterText.empty() && ptInRect(_filterClearRc, _mouseX, _mouseY);
                 } else {
                     _hoverRow = hitTestRow(_mouseY);
                     if (_hoverRow >= 0 && _hoverRow < static_cast<int>(_rows.size()) && !_rows[_hoverRow].node->isDir) {
-                        _hoverDeleteBtn = ptInRect(deleteBtnRectForRow(_rows[_hoverRow], _lastInnerW), _mouseX, _mouseY);
+                        if (_dualPaneActive) {
+                            _hoverMoveArrow = ptInRect(moveArrowRectForRow(_rows[_hoverRow], _lastInnerW), _mouseX, _mouseY);
+                        }
+                        if (!_hoverMoveArrow) {
+                            _hoverDeleteBtn = ptInRect(deleteBtnRectForRow(_rows[_hoverRow], _lastInnerW), _mouseX, _mouseY);
+                        }
                     }
                 }
             }
 
             if (_splitterHover) SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-            else if (_hoverHeaderBtn >= 0 || _hoverRow >= 0) SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            else if (_hoverHeaderBtn >= 0 || _hoverFilterClear || _hoverRow >= 0) SetCursor(LoadCursorW(nullptr, IDC_HAND));
             else SetCursor(LoadCursorW(nullptr, IDC_ARROW));
 
-            if (prevSplit != _splitterHover || _hoverHeaderBtn >= 0 || _hoverRow >= 0) redraw();
+            if (prevSplit != _splitterHover || _hoverHeaderBtn >= 0 || _hoverFilterClear || _hoverRow >= 0) redraw();
             return 0;
         }
         case WM_MOUSELEAVE:
@@ -1491,6 +1585,8 @@ LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
             _hoverHeaderBtn = -1;
             _hoverRow = -1;
             _hoverDeleteBtn = false;
+            _hoverMoveArrow = false;
+            _hoverFilterClear = false;
             redraw();
             return 0;
         case WM_LBUTTONDOWN: {
@@ -1528,6 +1624,7 @@ LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                         if (b.id == BTN_UP) navigateUp();
                         else if (b.id == BTN_BROWSE) browseForFolder();
                         else if (b.id == BTN_SEARCH) setFilterVisible(!_filterVisible, true);
+                        else if (b.id == BTN_DUAL && _cb.onToggleDualPane) _cb.onToggleDualPane();
                         else if (b.id == BTN_SORT) {
                             POINT pt{ static_cast<LONG>(std::lround(b.rc.left * scale)),
                                       static_cast<LONG>(std::lround(b.rc.bottom * scale)) };
@@ -1548,6 +1645,17 @@ LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 if (n->isDir) {
                     toggleFolder(n);
                 } else {
+                    if (_dualPaneActive && ptInRect(moveArrowRectForRow(_rows[idx], _lastInnerW), x, y)) {
+                        std::wstring destDir = _getDualPaneTargetDir ? _getDualPaneTargetDir() : L"";
+                        if (destDir.empty()) {
+                            MessageBoxW(_parent ? _parent : _hwnd,
+                                        L"Open a destination folder in the second file browser pane first.",
+                                        L"Move Video File", MB_OK | MB_ICONINFORMATION);
+                        } else {
+                            moveNodeToDirectory(n, destDir);
+                        }
+                        return 0;
+                    }
                     if (ptInRect(deleteBtnRectForRow(_rows[idx], _lastInnerW), x, y)) {
                         deleteNode(n, false);
                         return 0;

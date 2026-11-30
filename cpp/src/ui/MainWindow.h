@@ -111,6 +111,7 @@ private:
     void tickFsBarFade();
     void ensureAnimTimer();
     void setFileBrowser(bool on, bool animate = true);
+    void setFileBrowser2(bool on);
     void tickFileBrowserAnim();
     void setMinimal(bool on);
     void applyTheme();
@@ -161,6 +162,7 @@ private:
 
     std::unique_ptr<D2DMenuBar> _menuBar;
     std::unique_ptr<FileBrowserPanel> _fileBrowser;
+    std::unique_ptr<FileBrowserPanel> _fileBrowser2;
     std::unique_ptr<D2DControlBar> _dockedBar;
     std::unique_ptr<D2DControlBar> _fullscreenBar;
     std::unique_ptr<D2DOverlay> _overlay;
@@ -179,6 +181,9 @@ private:
     bool _isMiniPlayer = false;
     bool _isMinimal = false;
     bool _showFileBrowser = false;
+    bool _showFileBrowser2 = false;
+    bool _suppressBrowser1Sync = false;
+    double _fileBrowser2Width = 280.0;
     bool _browserAnimActive = false;
     float _browserAnimProgress = 0.0f;
     float _browserAnimFrom = 0.0f;

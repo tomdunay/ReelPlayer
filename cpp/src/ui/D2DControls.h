@@ -124,6 +124,7 @@ public:
     void setState(const ControlBarState& s);
     void setCallbacks(ControlBarCallbacks cb) { _cb = std::move(cb); }
     void setOpacity(BYTE alpha);
+    void cancelThumbnailWork() { stopPrewarm(); }
     void redraw();
     bool tickAnimation();
     bool isAnimating() const;
