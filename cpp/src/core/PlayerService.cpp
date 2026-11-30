@@ -113,6 +113,7 @@ std::wstring PlayerService::vlcVersion() {
 void PlayerService::vlcLogCallback(void* data, int level, const libvlc_log_t* ctx, const char* fmt, va_list args) {
     auto* self = static_cast<PlayerService*>(data);
     if (!self) return;
+    if (level < LIBVLC_NOTICE && !self->_log.captureDebug()) return;
     char buf[1024];
     std::vsnprintf(buf, sizeof(buf), fmt, args);
     const char* mod = nullptr;

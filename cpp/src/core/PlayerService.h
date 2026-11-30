@@ -31,12 +31,15 @@ public:
     std::vector<LogEntry> snapshot() const;
     void clear();
     void setOnAdded(std::function<void(const LogEntry&)> cb);
+    void setCaptureDebug(bool on) { _captureDebug.store(on, std::memory_order_relaxed); }
+    bool captureDebug() const { return _captureDebug.load(std::memory_order_relaxed); }
 
 private:
     mutable std::mutex _mtx;
     std::deque<LogEntry> _entries;
     size_t _capacity;
     std::function<void(const LogEntry&)> _onAdded;
+    std::atomic<bool> _captureDebug{ false };
 };
 
 struct TrackOption {

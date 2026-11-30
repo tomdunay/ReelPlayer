@@ -669,8 +669,12 @@ void Dialogs::showMediaInfo(HWND owner, PlayerService& engine) {
 }
 
 void Dialogs::showMessages(HWND owner, LogBuffer& log) {
+    log.setCaptureDebug(true);
     ModalDialog dlg;
-    if (!dlg.create(owner, L"Messages (libVLC Log)", 640, 440)) return;
+    if (!dlg.create(owner, L"Messages (libVLC Log)", 640, 440)) {
+        log.setCaptureDebug(false);
+        return;
+    }
     HINSTANCE hi = GetModuleHandleW(nullptr);
     std::wostringstream ss;
     for (const auto& e : log.snapshot()) {
@@ -689,6 +693,7 @@ void Dialogs::showMessages(HWND owner, LogBuffer& log) {
         return -1;
     };
     dlg.runModal();
+    log.setCaptureDebug(false);
 }
 
 static bool showHotkeyEditor(HWND owner, std::map<std::string, std::string>& overrides) {

@@ -182,7 +182,6 @@ int main() {
             svc.current().volume = 135;
             svc.current().loop = LoopMode::One;
             svc.current().hotkeys["Mute"] = "Ctrl+M";
-            svc.current().recentMoveDirs = { L"D:\\Archive\\Favorites", L"E:\\Clips" };
             CHECK(svc.save());
         }
         {
@@ -191,9 +190,6 @@ int main() {
             CHECK(s.volume == 135);
             CHECK(s.loop == LoopMode::One);
             CHECK(s.hotkeys["Mute"] == "Ctrl+M");
-            CHECK(s.recentMoveDirs.size() == 2);
-            CHECK(s.recentMoveDirs[0] == L"D:\\Archive\\Favorites");
-            CHECK(s.recentMoveDirs[1] == L"E:\\Clips");
         }
         fs::remove_all(dir);
     }

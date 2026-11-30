@@ -153,6 +153,7 @@ private:
     std::wstring _currentDir;
     std::wstring _activeFile;
     std::vector<std::wstring> _recentMoveDirs;
+    uint64_t _driveLabelGen = 0;
     Node* _currentDirNode = nullptr;
     Node* _pendingScrollNode = nullptr;
     std::unique_ptr<Node> _root;

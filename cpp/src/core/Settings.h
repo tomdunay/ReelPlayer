@@ -62,7 +62,6 @@ struct AppSettings {
     std::wstring fileBrowserDir;
     std::wstring fileBrowserSort = L"Name"; // Name | Size | Date
     bool fileBrowserSortAsc = true;
-    std::vector<std::wstring> recentMoveDirs;
     std::wstring lastFolder;
     std::vector<std::wstring> lastPlaylist;
     int lastPlaylistIndex = -1;

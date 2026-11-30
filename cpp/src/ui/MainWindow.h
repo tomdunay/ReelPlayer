@@ -125,6 +125,7 @@ private:
     void onTick250ms();
     void saveResumePosition();
     void saveState();
+    void flushSaveState();
     void handleCommandLine(const CommandLine& cmd, bool fromOtherInstance);
 
     HINSTANCE _hInst;
@@ -181,6 +182,7 @@ private:
     bool _appliedForCurrentMedia = false;
     bool _fittedForCurrentMedia = false;
     bool _rebuilding = false;
+    bool _saveStateDirty = false;
     int _playGeneration = 0;
     int _consecutiveErrors = 0;
     int _timelineTick = 0;

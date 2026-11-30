@@ -135,14 +135,6 @@ AppSettings& SettingsService::load() {
         getWstr("FileBrowserDir", s.fileBrowserDir);
         getWstr("FileBrowserSort", s.fileBrowserSort);
         getBool("FileBrowserSortAsc", s.fileBrowserSortAsc);
-        if (j.contains("RecentMoveDirs") && j["RecentMoveDirs"].is_array()) {
-            for (const auto& el : j["RecentMoveDirs"]) {
-                if (el.is_string()) {
-                    auto dir = toWide(el.get<std::string>());
-                    if (!dir.empty()) s.recentMoveDirs.push_back(std::move(dir));
-                }
-            }
-        }
         getWstr("LastFolder", s.lastFolder);
         if (j.contains("LastPlaylist") && j["LastPlaylist"].is_array()) {
             for (const auto& el : j["LastPlaylist"]) {
@@ -208,9 +200,6 @@ bool SettingsService::save() const {
         j["FileBrowserDir"] = s.fileBrowserDir.empty() ? json(nullptr) : json(toUtf8(s.fileBrowserDir));
         j["FileBrowserSort"] = toUtf8(s.fileBrowserSort);
         j["FileBrowserSortAsc"] = s.fileBrowserSortAsc;
-        json rmd = json::array();
-        for (const auto& dir : s.recentMoveDirs) rmd.push_back(toUtf8(dir));
-        j["RecentMoveDirs"] = rmd;
         j["LastFolder"] = s.lastFolder.empty() ? json(nullptr) : json(toUtf8(s.lastFolder));
         json lp = json::array();
         for (const auto& item : s.lastPlaylist) lp.push_back(toUtf8(item));

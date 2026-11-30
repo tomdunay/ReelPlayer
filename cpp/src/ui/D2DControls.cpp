@@ -105,6 +105,7 @@ bool D2DMenuBar::create(HWND parent, HINSTANCE hInst) {
         wc.lpfnWndProc = &D2DMenuBar::wndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         wc.lpszClassName = cls;
         RegisterClassExW(&wc);
         registered = true;
@@ -341,6 +342,12 @@ LRESULT CALLBACK D2DMenuBar::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
 LRESULT D2DMenuBar::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_SHOWWINDOW:
+            if (!wp) {
+                safeRelease(_brush);
+                safeRelease(_rt);
+            }
+            return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -417,6 +424,7 @@ struct ThumbResultMsg {
 struct SharedThumbStore {
     std::wstring mediaPath;
     int64_t gen = 0;
+    bool prewarmed = false;
     std::vector<std::pair<int64_t, std::vector<uint8_t>>> frames;
 };
 static SharedThumbStore g_thumbStore;
@@ -427,6 +435,7 @@ D2DControlBar::D2DControlBar(D2DContext& ctx, bool floatingPill)
 D2DControlBar::~D2DControlBar() {
     stopPrewarm();
     safeRelease(_cachedWicBmp);
+    releasePopupSurface();
     releaseTarget();
     if (_popupHwnd) DestroyWindow(_popupHwnd);
     if (_hwnd) DestroyWindow(_hwnd);
@@ -442,6 +451,7 @@ bool D2DControlBar::create(HWND parent, HINSTANCE hInst) {
         wc.lpfnWndProc = &D2DControlBar::wndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         wc.lpszClassName = cls;
         RegisterClassExW(&wc);
 
@@ -484,15 +494,17 @@ void D2DControlBar::setState(const ControlBarState& s) {
         if (g_thumbStore.mediaPath != s.mediaPath) {
             g_thumbStore.mediaPath = s.mediaPath;
             g_thumbStore.frames.clear();
+            g_thumbStore.prewarmed = false;
             ++g_thumbStore.gen;
         }
         _thumbReqGen = g_thumbStore.gen;
     }
     _state = s;
     // Start single-pass background keyframe storyboard pre-warming at IDLE priority
-    // (only from the docked bar; fullscreen bar reads the same shared cache).
-    if (!_floating && !_ffmpegMissing && _state.hasVideo && !_thumbMediaPath.empty() &&
-        _state.lengthMs > 2000 && _thumbMediaLenMs == 0) {
+    // once per media item (whichever control bar is active; both bars share g_thumbStore).
+    if (!g_thumbStore.prewarmed && !_ffmpegMissing && _state.hasVideo && !_thumbMediaPath.empty() &&
+        _state.lengthMs > 2000) {
+        g_thumbStore.prewarmed = true;
         _thumbMediaLenMs = _state.lengthMs;
         startPrewarmThumbnails(_thumbMediaPath, _thumbMediaLenMs);
     }
@@ -510,6 +522,28 @@ void D2DControlBar::redraw() {
 
 void D2DControlBar::hidePopup() {
     if (_popupHwnd && IsWindowVisible(_popupHwnd)) ShowWindow(_popupHwnd, SW_HIDE);
+    releasePopupSurface();
+}
+
+void D2DControlBar::releasePopupSurface() {
+    safeRelease(_popBr);
+    safeRelease(_popRt);
+    if (_popMemDc) {
+        if (_popOldBmp) SelectObject(_popMemDc, _popOldBmp);
+        DeleteDC(_popMemDc);
+        _popMemDc = nullptr;
+        _popOldBmp = nullptr;
+    }
+    if (_popBmp) {
+        DeleteObject(_popBmp);
+        _popBmp = nullptr;
+    }
+    _popW = _popH = 0;
+    _popLastLine1.clear();
+    _popLastLine2.clear();
+    _popLastThumbGen = -1;
+    _popLastThumbMs = -1;
+    _popLastScale = 0.0f;
 }
 
 bool D2DControlBar::isAnimating() const {
@@ -1138,67 +1172,6 @@ void D2DControlBar::renderPopup(int anchorScreenX, int anchorScreenY, const std:
     int pw = std::max(1, static_cast<int>(std::lround(dw * scale)));
     int ph = std::max(1, static_cast<int>(std::lround(dh * scale)));
 
-    HDC screenDc = GetDC(nullptr);
-    HDC memDc = CreateCompatibleDC(screenDc);
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = pw;
-    bi.bmiHeader.biHeight = -ph;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP bmp = CreateDIBSection(screenDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ oldBmp = SelectObject(memDc, bmp);
-
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    ID2D1DCRenderTarget* rt = nullptr;
-    if (SUCCEEDED(_ctx.d2d->CreateDCRenderTarget(&props, &rt)) && rt) {
-        RECT sub = { 0, 0, pw, ph };
-        rt->BindDC(memDc, &sub);
-        rt->SetDpi(scale * 96.0f, scale * 96.0f);
-        rt->BeginDraw();
-        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
-
-        ID2D1SolidColorBrush* br = nullptr;
-        rt->CreateSolidColorBrush(rgba(0x14141A, 0.96f), &br);
-        D2D1_RECT_F card = D2D1::RectF(0.5f, 0.5f, dw - 0.5f, dh - 0.5f);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(card, 7.0f, 7.0f), br);
-        br->SetColor(rgba(0xFFFFFF, 0.20f));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 7.0f, 7.0f), br, 1.0f);
-
-        float textTop = 2.0f;
-        if (hasThumb) {
-            ID2D1Bitmap* d2dBmp = nullptr;
-            if (SUCCEEDED(rt->CreateBitmapFromWicBitmap(bmpSrc, nullptr, &d2dBmp)) && d2dBmp) {
-                float tx = (dw - thumbW) * 0.5f;
-                rt->DrawBitmap(d2dBmp, D2D1::RectF(tx, 6.0f, tx + thumbW, 6.0f + thumbH));
-                d2dBmp->Release();
-            }
-            textTop = thumbH + 9.0f;
-        }
-
-        _ctx.fontSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        br->SetColor(rgba(0xF4F4F6));
-        if (line2.empty()) {
-            rt->DrawText(line1.c_str(), static_cast<UINT32>(line1.size()), _ctx.fontSmall,
-                         D2D1::RectF(6.0f, textTop, dw - 6.0f, dh - 2.0f), br);
-        } else {
-            rt->DrawText(line1.c_str(), static_cast<UINT32>(line1.size()), _ctx.fontSmall,
-                         D2D1::RectF(6.0f, textTop, dw - 6.0f, textTop + 18.0f), br);
-            br->SetColor(rgba(0xA1A1AA));
-            rt->DrawText(line2.c_str(), static_cast<UINT32>(line2.size()), _ctx.fontSmall,
-                         D2D1::RectF(6.0f, textTop + 17.0f, dw - 6.0f, dh - 2.0f), br);
-        }
-        _ctx.fontSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-
-        safeRelease(br);
-        rt->EndDraw();
-        rt->Release();
-    }
-
     int px = anchorScreenX - pw / 2;
     int py = anchorScreenY - ph - static_cast<int>(std::lround(8.0f * scale));
     HMONITOR mon = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONEAREST);
@@ -1207,17 +1180,108 @@ void D2DControlBar::renderPopup(int anchorScreenX, int anchorScreenY, const std:
         px = std::clamp<int>(px, mi.rcWork.left + 4, mi.rcWork.right - pw - 4);
         py = std::max<int>(py, mi.rcWork.top + 4);
     }
+
+    // Fast path: if popup content & dimensions are unchanged, just reposition without redrawing
+    const int64_t effThumbMs = hasThumb ? thumbTimeMs : -1;
+    const int64_t effThumbGen = hasThumb ? _thumbReqGen : -1;
+    if (_popBmp && _popW == pw && _popH == ph &&
+        _popLastLine1 == line1 && _popLastLine2 == line2 &&
+        _popLastThumbMs == effThumbMs && _popLastThumbGen == effThumbGen &&
+        _popLastScale == scale && IsWindowVisible(_popupHwnd)) {
+        SetWindowPos(_popupHwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return;
+    }
+
+    HDC screenDc = GetDC(nullptr);
+    if (!_popMemDc || !_popBmp || _popW != pw || _popH != ph) {
+        if (_popMemDc) {
+            if (_popOldBmp) SelectObject(_popMemDc, _popOldBmp);
+            DeleteDC(_popMemDc);
+            _popMemDc = nullptr;
+            _popOldBmp = nullptr;
+        }
+        if (_popBmp) { DeleteObject(_popBmp); _popBmp = nullptr; }
+        _popMemDc = CreateCompatibleDC(screenDc);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = pw;
+        bi.bmiHeader.biHeight = -ph;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        _popBmp = CreateDIBSection(screenDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        _popOldBmp = SelectObject(_popMemDc, _popBmp);
+        _popW = pw;
+        _popH = ph;
+    }
+
+    if (!_popRt) {
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (SUCCEEDED(_ctx.d2d->CreateDCRenderTarget(&props, &_popRt)) && _popRt) {
+            _popRt->CreateSolidColorBrush(rgba(0x14141A, 0.96f), &_popBr);
+        }
+    }
+
+    if (_popRt && _popBr) {
+        RECT sub = { 0, 0, pw, ph };
+        _popRt->BindDC(_popMemDc, &sub);
+        _popRt->SetDpi(scale * 96.0f, scale * 96.0f);
+        _popRt->BeginDraw();
+        _popRt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+        _popBr->SetColor(rgba(0x14141A, 0.96f));
+        D2D1_RECT_F card = D2D1::RectF(0.5f, 0.5f, dw - 0.5f, dh - 0.5f);
+        _popRt->FillRoundedRectangle(D2D1::RoundedRect(card, 7.0f, 7.0f), _popBr);
+        _popBr->SetColor(rgba(0xFFFFFF, 0.20f));
+        _popRt->DrawRoundedRectangle(D2D1::RoundedRect(card, 7.0f, 7.0f), _popBr, 1.0f);
+
+        float textTop = 2.0f;
+        if (hasThumb) {
+            ID2D1Bitmap* d2dBmp = nullptr;
+            if (SUCCEEDED(_popRt->CreateBitmapFromWicBitmap(bmpSrc, nullptr, &d2dBmp)) && d2dBmp) {
+                float tx = (dw - thumbW) * 0.5f;
+                _popRt->DrawBitmap(d2dBmp, D2D1::RectF(tx, 6.0f, tx + thumbW, 6.0f + thumbH));
+                d2dBmp->Release();
+            }
+            textTop = thumbH + 9.0f;
+        }
+
+        _ctx.fontSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        _popBr->SetColor(rgba(0xF4F4F6));
+        if (line2.empty()) {
+            _popRt->DrawText(line1.c_str(), static_cast<UINT32>(line1.size()), _ctx.fontSmall,
+                             D2D1::RectF(6.0f, textTop, dw - 6.0f, dh - 2.0f), _popBr);
+        } else {
+            _popRt->DrawText(line1.c_str(), static_cast<UINT32>(line1.size()), _ctx.fontSmall,
+                             D2D1::RectF(6.0f, textTop, dw - 6.0f, textTop + 18.0f), _popBr);
+            _popBr->SetColor(rgba(0xA1A1AA));
+            _popRt->DrawText(line2.c_str(), static_cast<UINT32>(line2.size()), _ctx.fontSmall,
+                             D2D1::RectF(6.0f, textTop + 17.0f, dw - 6.0f, dh - 2.0f), _popBr);
+        }
+        _ctx.fontSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        if (_popRt->EndDraw() == D2DERR_RECREATE_TARGET) {
+            safeRelease(_popBr);
+            safeRelease(_popRt);
+        }
+    }
+
     POINT ptDst = { px, py };
     SIZE szWnd = { pw, ph };
     POINT ptSrc = { 0, 0 };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
     ShowWindow(_popupHwnd, SW_SHOWNOACTIVATE);
-    UpdateLayeredWindow(_popupHwnd, screenDc, &ptDst, &szWnd, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
-
-    SelectObject(memDc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(memDc);
+    UpdateLayeredWindow(_popupHwnd, screenDc, &ptDst, &szWnd, _popMemDc, &ptSrc, 0, &bf, ULW_ALPHA);
     ReleaseDC(nullptr, screenDc);
+
+    _popLastLine1 = line1;
+    _popLastLine2 = line2;
+    _popLastThumbMs = effThumbMs;
+    _popLastThumbGen = effThumbGen;
+    _popLastScale = scale;
 }
 
 void D2DControlBar::updateHoverPopup() {
@@ -1275,6 +1339,12 @@ LRESULT CALLBACK D2DControlBar::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
 LRESULT D2DControlBar::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_SHOWWINDOW:
+            if (!wp) {
+                hidePopup();
+                releaseTarget();
+            }
+            return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -1509,36 +1579,78 @@ void D2DOverlay::setDropOverlay(bool visible, const std::wstring& text) {
 }
 
 void D2DOverlay::tickAnimation() {
-    bool dirty = false;
+    bool fullRedraw = false;
+    bool opacityOnly = false;
     ULONGLONG now = GetTickCount64();
     if (!_osdText.empty()) {
         ULONGLONG dt = now - _osdStartTick;
         if (dt >= 1600) {
             _osdText.clear();
             _osdAlpha = 0.0f;
-            dirty = true;
+            fullRedraw = true;
         } else if (dt > 1200) {
             _osdAlpha = 1.0f - static_cast<float>(dt - 1200) / 400.0f;
-            dirty = true;
+            if (_osdOnlyMode) opacityOnly = true;
+            else fullRedraw = true;
         }
     }
     if (!_errorText.empty() && now - _errorStartTick >= 6000) {
         _errorText.clear();
-        dirty = true;
+        fullRedraw = true;
     }
-    if (dirty) render();
+    if (fullRedraw) render();
+    else if (opacityOnly) updateOsdOpacityOnly();
+}
+
+void D2DOverlay::updateOsdOpacityOnly() {
+    if (!_hwnd || !IsWindowVisible(_hwnd)) return;
+    BYTE alpha = static_cast<BYTE>(std::clamp<int>(static_cast<int>(std::lround(_osdAlpha * 255.0f)), 0, 255));
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA };
+    UpdateLayeredWindow(_hwnd, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &bf, ULW_ALPHA);
 }
 
 void D2DOverlay::render() {
     if (!_hwnd || !_ctx.d2d) return;
-    bool anything = (!_osdText.empty() && _osdAlpha > 0.01f) || !_errorText.empty() || _dropVisible;
+    bool hasOsd = (!_osdText.empty() && _osdAlpha > 0.01f);
+    bool hasErr = !_errorText.empty();
+    bool anything = hasOsd || hasErr || _dropVisible;
     if (!anything) {
+        _osdOnlyMode = false;
         if (IsWindowVisible(_hwnd)) ShowWindow(_hwnd, SW_HIDE);
         return;
     }
 
-    int w = std::max<int>(1, _rect.right - _rect.left);
-    int h = std::max<int>(1, _rect.bottom - _rect.top);
+    float scale = dpiScaleFor(_hwnd);
+    int fullW = _rect.right - _rect.left;
+    int fullH = _rect.bottom - _rect.top;
+    if (fullW <= 1 || fullH <= 1) return;
+    float fullDw = static_cast<float>(fullW) / scale;
+
+    // Size the layered surface to just the pill when only OSD or only error toast is visible
+    // (~32 KB instead of 8-33 MB for a full 1080p/4K video overlay).
+    bool osdOnly = (hasOsd && !hasErr && !_dropVisible);
+    bool errOnly = (hasErr && !hasOsd && !_dropVisible);
+    _osdOnlyMode = osdOnly;
+
+    int dstX = _rect.left;
+    int dstY = _rect.top;
+    int w = fullW;
+    int h = fullH;
+    float pillW = 0.0f;
+    float errW = 0.0f;
+    if (osdOnly) {
+        pillW = std::min(560.0f, std::max(90.0f, static_cast<float>(_osdText.size()) * 9.2f + 36.0f));
+        w = std::max<int>(1, static_cast<int>(std::lround((pillW + 4.0f) * scale)));
+        h = std::max<int>(1, static_cast<int>(std::lround(40.0f * scale)));
+        dstX = _rect.right - static_cast<int>(std::lround((pillW + 22.0f) * scale));
+        dstY = _rect.top + static_cast<int>(std::lround(16.0f * scale));
+    } else if (errOnly) {
+        errW = std::min(std::max(240.0f, fullDw - 40.0f), std::max(240.0f, static_cast<float>(_errorText.size()) * 7.5f + 40.0f));
+        w = std::max<int>(1, static_cast<int>(std::lround((errW + 4.0f) * scale)));
+        h = std::max<int>(1, static_cast<int>(std::lround(42.0f * scale)));
+        dstX = _rect.left + static_cast<int>(std::lround(14.0f * scale));
+        dstY = _rect.top + static_cast<int>(std::lround(14.0f * scale));
+    }
 
     HDC screenDc = GetDC(nullptr);
     HDC memDc = CreateCompatibleDC(screenDc);
@@ -1560,7 +1672,6 @@ void D2DOverlay::render() {
     if (SUCCEEDED(_ctx.d2d->CreateDCRenderTarget(&props, &rt)) && rt) {
         RECT sub = { 0, 0, w, h };
         rt->BindDC(memDc, &sub);
-        float scale = dpiScaleFor(_hwnd);
         rt->SetDpi(scale * 96.0f, scale * 96.0f);
         float dw = static_cast<float>(w) / scale;
         float dh = static_cast<float>(h) / scale;
@@ -1584,21 +1695,24 @@ void D2DOverlay::render() {
         }
 
         // OSD frosted pill at top-right
-        if (!_osdText.empty() && _osdAlpha > 0.01f) {
-            float pillW = std::min(560.0f, std::max(90.0f, static_cast<float>(_osdText.size()) * 9.2f + 36.0f));
-            D2D1_RECT_F pill = D2D1::RectF(dw - pillW - 20.0f, 18.0f, dw - 20.0f, 54.0f);
-            br->SetColor(rgba(0x14141A, 0.88f * _osdAlpha));
+        if (hasOsd) {
+            float a = osdOnly ? 1.0f : _osdAlpha;
+            D2D1_RECT_F pill = osdOnly
+                ? D2D1::RectF(2.0f, 2.0f, 2.0f + pillW, 38.0f)
+                : D2D1::RectF(dw - std::min(560.0f, std::max(90.0f, static_cast<float>(_osdText.size()) * 9.2f + 36.0f)) - 20.0f, 18.0f, dw - 20.0f, 54.0f);
+            br->SetColor(rgba(0x14141A, 0.88f * a));
             rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 18.0f, 18.0f), br);
-            br->SetColor(rgba(0xFFFFFF, 0.18f * _osdAlpha));
+            br->SetColor(rgba(0xFFFFFF, 0.18f * a));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(pill, 18.0f, 18.0f), br, 1.0f);
-            br->SetColor(rgba(0xF4F4F6, _osdAlpha));
+            br->SetColor(rgba(0xF4F4F6, a));
             rt->DrawText(_osdText.c_str(), static_cast<UINT32>(_osdText.size()), _ctx.fontOsd, pill, br);
         }
 
         // Error toast at top-left
-        if (!_errorText.empty()) {
-            float errW = std::min(dw - 40.0f, std::max(240.0f, static_cast<float>(_errorText.size()) * 7.5f + 40.0f));
-            D2D1_RECT_F pill = D2D1::RectF(16.0f, 16.0f, 16.0f + errW, 54.0f);
+        if (hasErr) {
+            D2D1_RECT_F pill = errOnly
+                ? D2D1::RectF(2.0f, 2.0f, 2.0f + errW, 40.0f)
+                : D2D1::RectF(16.0f, 16.0f, 16.0f + std::min(dw - 40.0f, std::max(240.0f, static_cast<float>(_errorText.size()) * 7.5f + 40.0f)), 54.0f);
             br->SetColor(rgba(0x7F1D1D, 0.92f));
             rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 10.0f, 10.0f), br);
             br->SetColor(rgba(0xFCA5A5, 0.35f));
@@ -1613,10 +1727,13 @@ void D2DOverlay::render() {
         rt->Release();
     }
 
-    POINT ptDst = { _rect.left, _rect.top };
+    POINT ptDst = { dstX, dstY };
     SIZE szWnd = { w, h };
     POINT ptSrc = { 0, 0 };
-    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    BYTE constAlpha = osdOnly
+        ? static_cast<BYTE>(std::clamp<int>(static_cast<int>(std::lround(_osdAlpha * 255.0f)), 0, 255))
+        : 255;
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, constAlpha, AC_SRC_ALPHA };
     ShowWindow(_hwnd, SW_SHOWNOACTIVATE);
     UpdateLayeredWindow(_hwnd, screenDc, &ptDst, &szWnd, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
 
@@ -1647,6 +1764,7 @@ bool D2DIdlePanel::create(HWND parent, HINSTANCE hInst) {
         wc.lpfnWndProc = &D2DIdlePanel::wndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         wc.lpszClassName = cls;
         RegisterClassExW(&wc);
         registered = true;
@@ -1769,6 +1887,12 @@ LRESULT CALLBACK D2DIdlePanel::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 
 LRESULT D2DIdlePanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_SHOWWINDOW:
+            if (!wp) {
+                safeRelease(_logo);
+                safeRelease(_rt);
+            }
+            return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};

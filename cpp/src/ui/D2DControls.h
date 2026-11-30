@@ -149,6 +149,7 @@ private:
     void updateHoverPopup();
     void renderPopup(int anchorScreenX, int anchorScreenY, const std::wstring& line1, const std::wstring& line2,
                      int64_t thumbTimeMs, const std::vector<uint8_t>* imgBytes);
+    void releasePopupSurface();
     void requestThumbnail(const std::wstring& path, int64_t ms);
     void startPrewarmThumbnails(const std::wstring& path, int64_t lengthMs);
     void stopPrewarm();
@@ -198,6 +199,20 @@ private:
     float _cachedWicW = 0.0f;
     float _cachedWicH = 0.0f;
     IWICBitmap* _cachedWicBmp = nullptr;
+
+    // Reusable GDI/D2D surface for hover popup (released when hidden)
+    HDC _popMemDc = nullptr;
+    HBITMAP _popBmp = nullptr;
+    HGDIOBJ _popOldBmp = nullptr;
+    int _popW = 0;
+    int _popH = 0;
+    ID2D1DCRenderTarget* _popRt = nullptr;
+    ID2D1SolidColorBrush* _popBr = nullptr;
+    std::wstring _popLastLine1;
+    std::wstring _popLastLine2;
+    int64_t _popLastThumbGen = -1;
+    int64_t _popLastThumbMs = -1;
+    float _popLastScale = 0.0f;
 };
 
 /// Layered transparent OSD pill + Error toast + Drop overlay rendered over libVLC's HWND.
@@ -219,6 +234,7 @@ public:
 
 private:
     void render();
+    void updateOsdOpacityOnly();
 
     D2DContext& _ctx;
     HWND _hwnd = nullptr;
@@ -226,6 +242,7 @@ private:
     std::wstring _osdText;
     ULONGLONG _osdStartTick = 0;
     float _osdAlpha = 0.0f;
+    bool _osdOnlyMode = false;
 
     std::wstring _errorText;
     ULONGLONG _errorStartTick = 0;

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -14,6 +15,12 @@ namespace reel {
 
 namespace {
 constexpr UINT_PTR TimerAnimId = 71;
+constexpr UINT WM_APP_DRIVE_LABELS = WM_APP + 51;
+
+struct DriveLabelsMsg {
+    uint64_t gen = 0;
+    std::vector<std::pair<std::wstring, std::wstring>> labels; // (path, displayLabel)
+};
 
 constexpr int BTN_UP      = 1;
 constexpr int BTN_BROWSE  = 2;
@@ -124,6 +131,7 @@ bool FileBrowserPanel::create(HWND parent, HINSTANCE hInst) {
         wc.lpfnWndProc = &FileBrowserPanel::wndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         wc.lpszClassName = cls;
         RegisterClassExW(&wc);
         registered = true;
@@ -375,26 +383,44 @@ void FileBrowserPanel::populateDrives() {
     _root->expandAnim = 1.0f;
 
     DWORD mask = GetLogicalDrives();
+    std::vector<std::wstring> queryDrives;
     for (int i = 0; i < 26; ++i) {
         if (!(mask & (1u << i))) continue;
         wchar_t drv[4] = { static_cast<wchar_t>(L'A' + i), L':', L'\\', L'\0' };
         UINT type = GetDriveTypeW(drv);
         if (type == DRIVE_NO_ROOT_DIR || type == DRIVE_UNKNOWN) continue;
-        std::wstring label(drv);
-        wchar_t volName[128] = {};
-        if (GetVolumeInformationW(drv, volName, 128, nullptr, nullptr, nullptr, nullptr, 0) && volName[0]) {
-            label = std::wstring(volName) + L" (" + drv[0] + L":)";
-        }
         auto n = std::make_unique<Node>();
-        n->name = label;
+        n->name = drv;
         n->path = drv;
         n->isDir = true;
         n->isDrive = true;
         n->parent = _root.get();
         _root->children.push_back(std::move(n));
+        if (type == DRIVE_FIXED || type == DRIVE_REMOVABLE) {
+            queryDrives.emplace_back(drv);
+        }
     }
     rebuildFlatRows();
     redraw();
+
+    // Fetch volume labels off the UI thread so sleeping USB/network drives never stall opening
+    if (!queryDrives.empty() && _hwnd) {
+        uint64_t gen = ++_driveLabelGen;
+        HWND target = _hwnd;
+        std::thread([target, gen, drives = std::move(queryDrives)]() {
+            auto* msg = new DriveLabelsMsg{ gen, {} };
+            for (const auto& drv : drives) {
+                wchar_t volName[128] = {};
+                if (GetVolumeInformationW(drv.c_str(), volName, 128, nullptr, nullptr, nullptr, nullptr, 0) && volName[0]) {
+                    std::wstring label = std::wstring(volName) + L" (" + drv[0] + L":)";
+                    msg->labels.emplace_back(drv, std::move(label));
+                }
+            }
+            if (msg->labels.empty() || !PostMessageW(target, WM_APP_DRIVE_LABELS, 0, reinterpret_cast<LPARAM>(msg))) {
+                delete msg;
+            }
+        }).detach();
+    }
 }
 
 void FileBrowserPanel::scrollToNode(Node* target, float topPaddingRows) {
@@ -1105,6 +1131,28 @@ LRESULT CALLBACK FileBrowserPanel::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
 LRESULT FileBrowserPanel::handleMsg(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_SHOWWINDOW:
+            if (!wp) releaseTarget();
+            return 0;
+        case WM_APP_DRIVE_LABELS: {
+            auto* res = reinterpret_cast<DriveLabelsMsg*>(lp);
+            if (res) {
+                if (res->gen == _driveLabelGen && _root) {
+                    bool changed = false;
+                    for (const auto& [path, label] : res->labels) {
+                        for (auto& ch : _root->children) {
+                            if (ch->isDrive && _wcsicmp(ch->path.c_str(), path.c_str()) == 0) {
+                                if (ch->name != label) { ch->name = label; changed = true; }
+                                break;
+                            }
+                        }
+                    }
+                    if (changed) redraw();
+                }
+                delete res;
+            }
+            return 0;
+        }
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};

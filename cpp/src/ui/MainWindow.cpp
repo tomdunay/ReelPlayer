@@ -3,6 +3,7 @@
 #include "core/PlaylistParser.h"
 #include "core/StrUtil.h"
 #include "core/TimeFormat.h"
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -19,6 +20,7 @@ constexpr UINT_PTR TimerAnimId = 2;
 constexpr UINT_PTR TimerFsHideId = 3;
 constexpr UINT_PTR TimerClickPauseId = 4;
 constexpr UINT_PTR TimerBrowserAnimId = 5;
+constexpr UINT_PTR TimerSaveStateId = 6;
 
 // Static menu command IDs
 enum CmdId : UINT {
@@ -175,10 +177,7 @@ bool MainWindow::create() {
             if (destName.empty()) destName = np.parent_path().wstring();
             showOsd(L"Moved " + np.filename().wstring() + L" to " + destName);
         },
-        [this](const std::vector<std::wstring>& dirs) {
-            _settings.current().recentMoveDirs = dirs;
-            saveState();
-        },
+        nullptr,
         [this](const std::wstring& dir) {
             _settings.current().fileBrowserDir = dir;
         },
@@ -201,7 +200,6 @@ bool MainWindow::create() {
         if (s.fileBrowserSort == L"Size") sm = FileSortMode::Size;
         else if (s.fileBrowserSort == L"Date") sm = FileSortMode::DateCreated;
         _fileBrowser->setSort(sm, s.fileBrowserSortAsc);
-        _fileBrowser->setRecentMoveDirs(s.recentMoveDirs);
     }
 
     // Video host child HWND
@@ -276,9 +274,16 @@ bool MainWindow::create() {
 }
 
 void MainWindow::showAndHandleCommandLine(const CommandLine& cmd) {
+    // Cloak the window during initial show + first Direct2D child paint so DWM never flashes
+    // an unpainted white frame before the dark UI surfaces are presented (zero startup penalty).
+    BOOL cloak = TRUE;
+    DwmSetWindowAttribute(_hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
     ShowWindow(_hwnd, _settings.current().windowMaximized ? SW_SHOWMAXIMIZED : SW_SHOW);
-    UpdateWindow(_hwnd);
     layoutChildren();
+    RedrawWindow(_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    cloak = FALSE;
+    DwmSetWindowAttribute(_hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+
     syncOverlays();
     handleCommandLine(cmd, false);
 
@@ -1524,10 +1529,13 @@ void MainWindow::pushControlBarState() {
     st.hasResumeOffer = _resumeOffer.has_value();
     if (_resumeOffer) st.resumeOfferText = L"Continue " + TimeFormat::format(_resumeOffer->second);
 
-    if (_dockedBar) _dockedBar->setState(st);
-    if (_fullscreenBar) {
-        st.isFullscreenBar = true;
-        _fullscreenBar->setState(st);
+    if (_isFullscreen || _isMiniPlayer) {
+        if (_fullscreenBar) {
+            st.isFullscreenBar = true;
+            _fullscreenBar->setState(st);
+        }
+    } else {
+        if (_dockedBar) _dockedBar->setState(st);
     }
 }
 
@@ -1695,17 +1703,21 @@ void MainWindow::onTick250ms() {
     if (_rebuilding || !_engine.isActive()) return;
     int64_t len = _engine.lengthMs();
     int64_t time = _engine.timeMs();
-    if (len > 0 && len != _lenMs) _lenMs = len;
-    _isSeekable = _engine.isSeekable();
+    bool changed = false;
+    if (len > 0 && len != _lenMs) { _lenMs = len; changed = true; }
+    bool seekable = _engine.isSeekable();
+    if (seekable != _isSeekable) { _isSeekable = seekable; changed = true; }
     if (!_isUserSeeking && time >= 0 && (GetTickCount64() - _lastSeekTick) >= 350) {
-        _posMs = time;
+        if (time != _posMs) { _posMs = time; changed = true; }
         if (_abStartMs && _abEndMs && time >= *_abEndMs) {
             seek(*_abStartMs);
             return;
         }
     }
-    pushControlBarState();
-    _taskbar.updateProgress(true, _isPaused, _posMs, _lenMs);
+    if (changed || _isPlaying) {
+        pushControlBarState();
+        _taskbar.updateProgress(true, _isPaused, _posMs, _lenMs);
+    }
     if (_isPlaying && ++_timelineTick % 4 == 0) _smtc.updateTimeline(time, len);
 }
 
@@ -1716,6 +1728,17 @@ void MainWindow::saveResumePosition() {
 }
 
 void MainWindow::saveState() {
+    _saveStateDirty = true;
+    if (_hwnd) {
+        SetTimer(_hwnd, TimerSaveStateId, 350, nullptr);
+    } else {
+        flushSaveState();
+    }
+}
+
+void MainWindow::flushSaveState() {
+    if (_hwnd) KillTimer(_hwnd, TimerSaveStateId);
+    _saveStateDirty = false;
     saveResumePosition();
     _resume.save();
     auto& s = _settings.current();
@@ -1863,6 +1886,8 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (wp == TimerBrowserAnimId) {
                 tickFileBrowserAnim();
+            } else if (wp == TimerSaveStateId) {
+                flushSaveState();
             } else if (wp == TimerClickPauseId) {
                 KillTimer(_hwnd, TimerClickPauseId);
                 if (!_isIdle && _engine.isActive()) togglePlayPause();
@@ -2060,11 +2085,12 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
                 s.windowHeight = r.bottom - r.top;
                 s.windowMaximized = transient ? _savedMaximized : (IsZoomed(_hwnd) != 0);
             }
-            saveState();
+            flushSaveState();
             KillTimer(_hwnd, TimerTickId);
             KillTimer(_hwnd, TimerAnimId);
             KillTimer(_hwnd, TimerFsHideId);
             KillTimer(_hwnd, TimerBrowserAnimId);
+            KillTimer(_hwnd, TimerSaveStateId);
             DestroyWindow(_hwnd);
             return 0;
         }
