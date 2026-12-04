@@ -65,6 +65,8 @@ struct AppSettings {
     bool fileBrowserSortAsc = true;
     std::wstring lastFolder;
     int fastCurateCount = 4;
+    int videoEnhancePreset = 0; // 0=Off, 1=Clarity, 2=Vivid, 3=Cinema, 4=MaxDetail
+    float videoEnhanceStrength = 0.75f;
     std::vector<std::wstring> lastPlaylist;
     int lastPlaylistIndex = -1;
 

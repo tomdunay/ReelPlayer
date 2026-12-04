@@ -80,6 +80,16 @@ struct MediaStatsInfo {
     int lostAbuffers = 0;
 };
 
+struct VideoFrameCallbacks {
+    bool enabled = false;
+    libvlc_video_format_cb setup = nullptr;
+    libvlc_video_cleanup_cb cleanup = nullptr;
+    libvlc_video_lock_cb lock = nullptr;
+    libvlc_video_unlock_cb unlock = nullptr;
+    libvlc_video_display_cb display = nullptr;
+    void* opaque = nullptr;
+};
+
 class PlayerService {
 public:
     explicit PlayerService(const std::vector<std::string>& libVlcOptions, bool asyncInit = false);
@@ -96,6 +106,7 @@ public:
     MediaItemPtr currentItem() const;
 
     void setHwnd(HWND hwnd);
+    void setVideoCallbacks(const VideoFrameCallbacks& cb);
 
     // Events (raised on libVLC/worker threads; UI must PostMessage to marshal)
     std::function<void(std::wstring)> onInitFailed;
@@ -189,6 +200,7 @@ private:
     };
 
     EnginePair createEngine(const std::vector<std::string>& options);
+    void applyVideoOutput(libvlc_media_player_t* mp);
     void disposeRetired();
     void workLoop();
 
@@ -200,6 +212,8 @@ private:
     std::atomic<libvlc_media_player_t*> _mp{ nullptr };
     std::atomic<libvlc_media_t*> _media{ nullptr };
     std::atomic<HWND> _hwnd{ nullptr };
+    mutable std::mutex _vcbMtx;
+    VideoFrameCallbacks _videoCb;
     std::atomic<int64_t> _pendingSeekMs{ -1 };
     libvlc_equalizer_t* _eq = nullptr;
 

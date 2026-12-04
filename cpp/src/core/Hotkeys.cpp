@@ -32,6 +32,8 @@ const std::vector<HotkeyAction>& HotkeyActions::all() {
         { "CycleAspect", "Cycle aspect ratio", { "A" } },
         { "CycleCrop", "Cycle crop", { "C" } },
         { "CycleZoom", "Cycle zoom", { "Z" } },
+        { "CycleVideoEnhance", "Cycle GPU video enhance", { "Shift+V" } },
+        { "ToggleEnhanceCompare", "Toggle GPU enhance split compare", { "Shift+C" } },
         { "CycleAudio", "Cycle audio track", { "B" } },
         { "CycleSubtitle", "Cycle subtitle track", { "V" } },
         { "SubDelayDown", "Subtitle delay -50 ms", { "G" } },

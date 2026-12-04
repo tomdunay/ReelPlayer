@@ -45,6 +45,7 @@ add_executable(ReelPlayer WIN32
     src/main.cpp
     src/win/WinInterop.cpp
     src/win/MediaControls.cpp
+    src/win/D3D11VideoEnhancer.cpp
     src/ui/D2DControls.cpp
     src/ui/FileBrowserPanel.cpp
     src/ui/MainWindow.cpp
@@ -55,6 +56,9 @@ add_executable(ReelPlayer WIN32
 target_link_libraries(ReelPlayer PRIVATE
     reelplayer_core
     d2d1
+    d3d11
+    d3dcompiler
+    dxgi
     dwrite
     dwmapi
     windowscodecs

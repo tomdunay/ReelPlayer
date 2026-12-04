@@ -138,6 +138,10 @@ AppSettings& SettingsService::load() {
         getBool("FileBrowserSortAsc", s.fileBrowserSortAsc);
         getWstr("LastFolder", s.lastFolder);
         getInt("FastCurateCount", s.fastCurateCount);
+        getInt("VideoEnhancePreset", s.videoEnhancePreset);
+        if (j.contains("VideoEnhanceStrength") && j["VideoEnhanceStrength"].is_number()) {
+            s.videoEnhanceStrength = static_cast<float>(j["VideoEnhanceStrength"].get<double>());
+        }
         if (j.contains("LastPlaylist") && j["LastPlaylist"].is_array()) {
             for (const auto& el : j["LastPlaylist"]) {
                 if (el.is_string()) s.lastPlaylist.push_back(toWide(el.get<std::string>()));
@@ -205,6 +209,8 @@ bool SettingsService::save() const {
         j["FileBrowserSortAsc"] = s.fileBrowserSortAsc;
         j["LastFolder"] = s.lastFolder.empty() ? json(nullptr) : json(toUtf8(s.lastFolder));
         j["FastCurateCount"] = s.fastCurateCount;
+        j["VideoEnhancePreset"] = s.videoEnhancePreset;
+        j["VideoEnhanceStrength"] = static_cast<double>(s.videoEnhanceStrength);
         json lp = json::array();
         for (const auto& item : s.lastPlaylist) lp.push_back(toUtf8(item));
         j["LastPlaylist"] = lp;

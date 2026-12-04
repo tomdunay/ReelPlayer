@@ -306,6 +306,25 @@ int main() {
         fs::remove_all(dir);
     }
 
+    // 10. GPU Video Enhance settings persistence & hotkeys
+    {
+        auto dir = makeTempDir();
+        SettingsService svc(dir.wstring());
+        svc.current().videoEnhancePreset = 2;
+        svc.current().videoEnhanceStrength = 0.5f;
+        CHECK(svc.save());
+
+        SettingsService svc2(dir.wstring());
+        svc2.load();
+        CHECK(svc2.current().videoEnhancePreset == 2);
+        CHECK(std::abs(svc2.current().videoEnhanceStrength - 0.5f) < 0.001f);
+
+        HotkeyMap hk;
+        CHECK(hk.resolve("Shift+V") == "CycleVideoEnhance");
+        CHECK(hk.resolve("Shift+C") == "ToggleEnhanceCompare");
+        fs::remove_all(dir);
+    }
+
     std::cout << "CoreTests: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
 }

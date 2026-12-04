@@ -243,7 +243,35 @@ PlayerService::~PlayerService() {
 
 void PlayerService::setHwnd(HWND hwnd) {
     _hwnd.store(hwnd);
-    if (auto* mp = _mp.load()) libvlc_media_player_set_hwnd(mp, hwnd);
+    if (auto* mp = _mp.load()) applyVideoOutput(mp);
+}
+
+void PlayerService::setVideoCallbacks(const VideoFrameCallbacks& cb) {
+    {
+        std::lock_guard lk(_vcbMtx);
+        _videoCb = cb;
+    }
+    post([this] {
+        if (auto* mp = _mp.load()) applyVideoOutput(mp);
+    });
+}
+
+void PlayerService::applyVideoOutput(libvlc_media_player_t* mp) {
+    if (!mp) return;
+    VideoFrameCallbacks cb;
+    {
+        std::lock_guard lk(_vcbMtx);
+        cb = _videoCb;
+    }
+    if (cb.enabled && cb.setup && cb.lock) {
+        libvlc_media_player_set_hwnd(mp, nullptr);
+        libvlc_video_set_format_callbacks(mp, cb.setup, cb.cleanup);
+        libvlc_video_set_callbacks(mp, cb.lock, cb.unlock, cb.display, cb.opaque);
+    } else {
+        libvlc_video_set_format_callbacks(mp, nullptr, nullptr);
+        libvlc_video_set_callbacks(mp, nullptr, nullptr, nullptr, nullptr);
+        if (HWND h = _hwnd.load()) libvlc_media_player_set_hwnd(mp, h);
+    }
 }
 
 MediaItemPtr PlayerService::currentItem() const {
@@ -343,7 +371,7 @@ void PlayerService::open(const MediaItemPtr& item, int64_t startMs, const std::v
         }
 
         libvlc_media_player_set_media(mp, media);
-        if (HWND h = _hwnd.load()) libvlc_media_player_set_hwnd(mp, h);
+        applyVideoOutput(mp);
         libvlc_media_player_play(mp);
 
         if (auto* old = _media.exchange(media)) libvlc_media_release(old);

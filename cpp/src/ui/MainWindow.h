@@ -9,6 +9,7 @@
 #include "ui/Dialogs.h"
 #include "ui/FastCurateWindow.h"
 #include "ui/FileBrowserPanel.h"
+#include "win/D3D11VideoEnhancer.h"
 #include "win/MediaControls.h"
 #include "win/WinInterop.h"
 #include <windows.h>
@@ -104,6 +105,10 @@ private:
     void openSubtitleAppearance();
     void fitWindowToVideo(bool showFeedback = false);
     void openFastCurate();
+    void setVideoEnhancePreset(VideoEnhancePreset preset, bool showFeedback = true);
+    void setVideoEnhanceStrength(float strength);
+    void toggleVideoEnhanceCompare();
+    void showEnhanceMenuAtCursor();
 
     // UI state
     void setFullscreen(bool on);
@@ -161,7 +166,7 @@ private:
     HMENU _mainMenu = nullptr;
     HMENU _dynTitle = nullptr, _dynChapter = nullptr, _dynSpeed = nullptr;
     HMENU _dynAudioTrack = nullptr, _dynAudioDevice = nullptr, _dynStereo = nullptr;
-    HMENU _dynVideoTrack = nullptr, _dynZoom = nullptr, _dynAspect = nullptr, _dynCrop = nullptr, _dynDeint = nullptr;
+    HMENU _dynVideoTrack = nullptr, _dynZoom = nullptr, _dynAspect = nullptr, _dynCrop = nullptr, _dynDeint = nullptr, _dynEnhance = nullptr;
     HMENU _dynSubTrack = nullptr;
 
     std::unique_ptr<D2DMenuBar> _menuBar;
@@ -172,6 +177,8 @@ private:
     std::unique_ptr<D2DOverlay> _overlay;
     std::unique_ptr<D2DIdlePanel> _idlePanel;
     std::unique_ptr<FastCurateWindow> _fastCurate;
+    D3D11VideoEnhancer _videoEnhancer;
+    VideoEnhanceParams _enhanceParams;
 
     // Playback state
     bool _darkTheme = true;

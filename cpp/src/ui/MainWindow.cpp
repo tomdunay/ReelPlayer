@@ -49,6 +49,12 @@ enum CmdId : UINT {
     ID_DYN_CROP_BASE = 3300,
     ID_DYN_DEINT_BASE = 3400,
     ID_DYN_SUBTRACK_BASE = 3500,
+    ID_DYN_ENHANCE_BASE = 3800,
+    ID_ENHANCE_COMPARE = 3820,
+    ID_ENHANCE_STR_25 = 3821,
+    ID_ENHANCE_STR_50 = 3822,
+    ID_ENHANCE_STR_75 = 3823,
+    ID_ENHANCE_STR_100 = 3824,
 };
 
 constexpr float kRates[] = { 0.25f, 0.5f, 0.67f, 0.75f, 0.8f, 0.9f, 1.0f, 1.1f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f, 4.0f };
@@ -88,6 +94,9 @@ MainWindow::~MainWindow() {
         _fastCurate->closeNow();
         _fastCurate.reset();
     }
+    _engine.releaseMediaSync();
+    _engine.setVideoCallbacks({});
+    _videoEnhancer.shutdown();
     _engine.onOpening = nullptr;
     _engine.onStateChanged = nullptr;
     _engine.onEndReached = nullptr;
@@ -162,10 +171,12 @@ bool MainWindow::create() {
     _menuBar->create(_hwnd, _hInst);
     {
         static constexpr const wchar_t* kTopLabels[] = {
-            L"Media", L"Playback", L"Audio", L"Video", L"Subtitle", L"Tools", L"View", L"Help"
+            L"Media", L"Playback", L"Audio", L"Video", L"Subtitle", L"Enhance", L"Tools", L"View", L"Help"
         };
         std::vector<std::pair<std::wstring, HMENU>> topMenus;
-        for (int i = 0; i < 8; ++i) topMenus.emplace_back(kTopLabels[i], GetSubMenu(_mainMenu, i));
+        for (int i = 0; i < static_cast<int>(std::size(kTopLabels)); ++i) {
+            topMenus.emplace_back(kTopLabels[i], GetSubMenu(_mainMenu, i));
+        }
         _menuBar->setMenus(std::move(topMenus));
         _menuBar->setSidebarCallback([this]() { setFileBrowser(!_showFileBrowser); });
     }
@@ -323,6 +334,22 @@ bool MainWindow::create() {
     _videoHost = CreateWindowExW(0, L"ReelVideoHost", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                                  0, 0, 640, 400, _videoViewport, nullptr, _hInst, this);
     _engine.setHwnd(_videoHost);
+    _enhanceParams.preset = VideoEnhanceParams::clampPreset(s.videoEnhancePreset);
+    _enhanceParams.strength = VideoEnhanceParams::clampStrength(s.videoEnhanceStrength);
+    if (_enhanceParams.preset != VideoEnhancePreset::Off && _videoEnhancer.init(_videoHost)) {
+        _videoEnhancer.setParams(_enhanceParams);
+        _engine.setVideoCallbacks({
+            true,
+            &D3D11VideoEnhancer::vlcSetup,
+            &D3D11VideoEnhancer::vlcCleanup,
+            &D3D11VideoEnhancer::vlcLock,
+            &D3D11VideoEnhancer::vlcUnlock,
+            &D3D11VideoEnhancer::vlcDisplay,
+            &_videoEnhancer
+        });
+    } else if (_enhanceParams.preset != VideoEnhancePreset::Off) {
+        _enhanceParams.preset = VideoEnhancePreset::Off;
+    }
 
     // Direct2D children
     _idlePanel = std::make_unique<D2DIdlePanel>(_d2d);
@@ -503,6 +530,8 @@ void MainWindow::buildMenus() {
     addItem(mSub, ID_SUB_SIZE_DOWN, L"&Smaller Subtitles\tAlt+Down");
     addItem(mSub, ID_SUB_APPEARANCE, L"Subtitle &Appearance...");
 
+    _dynEnhance = addSub(_mainMenu, L"E&nhance");
+
     HMENU mTools = addSub(_mainMenu, L"T&ools");
     addItem(mTools, ID_FAST_CURATE, L"&Fast Curate...\tCtrl+Shift+F");
     addSep(mTools);
@@ -590,6 +619,22 @@ void MainWindow::populateDynamicSubmenu(HMENU menu) {
     } else if (menu == _dynDeint) {
         for (size_t i = 0; i < std::size(kDeints); ++i)
             AppendMenuW(menu, MF_STRING | (static_cast<int>(i) == _deintIdx ? MF_CHECKED : 0), ID_DYN_DEINT_BASE + static_cast<UINT>(i), kDeints[i].name);
+    } else if (menu == _dynEnhance) {
+        for (int i = 0; i <= static_cast<int>(VideoEnhancePreset::MaxDetail); ++i) {
+            auto p = static_cast<VideoEnhancePreset>(i);
+            std::wstring label = VideoEnhanceParams::presetName(p);
+            AppendMenuW(menu, MF_STRING | (_enhanceParams.preset == p ? MF_CHECKED : 0),
+                        ID_DYN_ENHANCE_BASE + static_cast<UINT>(i), label.c_str());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (_enhanceParams.splitCompare ? MF_CHECKED : 0),
+                    ID_ENHANCE_COMPARE, L"Before / After Split Compare\tShift+C");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        int pct = static_cast<int>(std::lround(_enhanceParams.strength * 100.0f));
+        AppendMenuW(menu, MF_STRING | (pct <= 37 ? MF_CHECKED : 0), ID_ENHANCE_STR_25, L"Strength: 25% (Subtle)");
+        AppendMenuW(menu, MF_STRING | (pct > 37 && pct <= 62 ? MF_CHECKED : 0), ID_ENHANCE_STR_50, L"Strength: 50% (Balanced)");
+        AppendMenuW(menu, MF_STRING | (pct > 62 && pct <= 87 ? MF_CHECKED : 0), ID_ENHANCE_STR_75, L"Strength: 75% (Strong)");
+        AppendMenuW(menu, MF_STRING | (pct > 87 ? MF_CHECKED : 0), ID_ENHANCE_STR_100, L"Strength: 100% (Maximum)");
     }
 
     if (GetMenuItemCount(menu) == 0) AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"(empty)");
@@ -649,6 +694,18 @@ void MainWindow::showContextMenu(int screenX, int screenY) {
     AppendMenuW(cm, MF_STRING | (_hasVideo ? 0 : MF_GRAYED), ID_SNAPSHOT, L"Take Snapshot\tShift+S");
     AppendMenuW(cm, MF_STRING | (_hasVideo ? 0 : MF_GRAYED), ID_COPY_FRAME, L"Copy Frame to Clipboard\tCtrl+Shift+C");
     AppendMenuW(cm, MF_STRING, ID_ROTATE, L"Rotate 90°\tCtrl+R");
+    {
+        HMENU enhSub = CreatePopupMenu();
+        for (int i = 0; i <= static_cast<int>(VideoEnhancePreset::MaxDetail); ++i) {
+            auto p = static_cast<VideoEnhancePreset>(i);
+            AppendMenuW(enhSub, MF_STRING | (_enhanceParams.preset == p ? MF_CHECKED : 0),
+                        ID_DYN_ENHANCE_BASE + static_cast<UINT>(i), VideoEnhanceParams::presetName(p));
+        }
+        AppendMenuW(enhSub, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(enhSub, MF_STRING | (_enhanceParams.splitCompare ? MF_CHECKED : 0),
+                    ID_ENHANCE_COMPARE, L"Before / After Split Compare\tShift+C");
+        AppendMenuW(cm, MF_POPUP, reinterpret_cast<UINT_PTR>(enhSub), L"GPU Video Enhance");
+    }
     AppendMenuW(cm, MF_STRING | (_abStartMs.has_value() ? MF_CHECKED : 0), ID_AB_LOOP, L"A-B Loop\tShift+L");
     AppendMenuW(cm, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(cm, MF_STRING, ID_OPEN_FILE, L"Open File...\tCtrl+O");
@@ -761,6 +818,7 @@ void MainWindow::updateVideoTransform() {
         _panX = 0.0f;
         _panY = 0.0f;
         SetWindowPos(_videoHost, nullptr, 0, 0, vw, vh, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (_enhanceParams.preset != VideoEnhancePreset::Off) _videoEnhancer.notifyResize();
         return;
     }
     int hostW = std::max<int>(vw, static_cast<int>(std::lround(static_cast<double>(vw) * _viewZoom)));
@@ -771,6 +829,7 @@ void MainWindow::updateVideoTransform() {
                  static_cast<int>(std::lround(_panX)),
                  static_cast<int>(std::lround(_panY)),
                  hostW, hostH, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (_enhanceParams.preset != VideoEnhancePreset::Off) _videoEnhancer.notifyResize();
 }
 
 void MainWindow::zoomVideoAt(float factor, POINT screenPt) {
@@ -919,6 +978,13 @@ void MainWindow::runAction(const std::string& action) {
     } else if (action == "CycleAspect") setAspect(_aspectIdx + 1);
     else if (action == "CycleCrop") setCrop(_cropIdx + 1);
     else if (action == "CycleZoom") setZoom(_zoomIdx + 1);
+    else if (action == "OpenEnhanceMenu") {
+        showEnhanceMenuAtCursor();
+    } else if (action == "CycleVideoEnhance") {
+        showEnhanceMenuAtCursor();
+    } else if (action == "ToggleEnhanceCompare") {
+        toggleVideoEnhanceCompare();
+    }
     else if (action == "Snapshot") takeSnapshot();
     else if (action == "CopyFrame") copyFrameToClipboard();
     else if (action == "RotateVideo") rotateVideo();
@@ -1980,6 +2046,116 @@ void MainWindow::openFastCurate() {
     }
 }
 
+void MainWindow::setVideoEnhancePreset(VideoEnhancePreset preset, bool showFeedback) {
+    if (_rebuilding) return;
+    bool wasActive = (_enhanceParams.preset != VideoEnhancePreset::Off);
+    bool nowActive = (preset != VideoEnhancePreset::Off);
+
+    _enhanceParams.preset = preset;
+    if (!nowActive) _enhanceParams.splitCompare = false;
+    _settings.current().videoEnhancePreset = static_cast<int>(preset);
+    _settings.save();
+
+    std::wstring osd = L"Enhance: " + std::wstring(VideoEnhanceParams::presetName(preset));
+
+    if (wasActive == nowActive) {
+        if (nowActive) _videoEnhancer.setParams(_enhanceParams);
+        if (showFeedback) showOsd(osd);
+        pushControlBarState();
+        return;
+    }
+
+    // Switching between Direct3D11 GPU shader mode (vmem) and native libVLC HWND mode:
+    // Capture current playback position, release the active vout & DXGI swapchain cleanly,
+    // then rebuild a fresh libVLC media player so the video NEVER pops out into a separate window.
+    bool hadActiveMedia = _engine.isActive();
+    MediaItemPtr resumeItem = hadActiveMedia ? _playlist.current() : nullptr;
+    int64_t resumePosMs = resumeItem ? std::max<int64_t>(0, _engine.timeMs()) : 0;
+    RestartInfo restartInfo{ _engine.state() == libvlc_Paused, showFeedback ? osd : L"", _engine.audioDelayUs(), _engine.spuDelayUs() };
+
+    if (hadActiveMedia) {
+        _engine.releaseMediaSync();
+    }
+
+    if (nowActive) {
+        if (!_videoEnhancer.isInitialized() && !_videoEnhancer.init(_videoHost)) {
+            _enhanceParams.preset = VideoEnhancePreset::Off;
+            _settings.current().videoEnhancePreset = 0;
+            _settings.save();
+            showError(L"Could not initialize Direct3D 11 GPU Video Enhancer");
+            pushControlBarState();
+            return;
+        }
+        _videoEnhancer.setParams(_enhanceParams);
+        _engine.setVideoCallbacks({
+            true,
+            &D3D11VideoEnhancer::vlcSetup,
+            &D3D11VideoEnhancer::vlcCleanup,
+            &D3D11VideoEnhancer::vlcLock,
+            &D3D11VideoEnhancer::vlcUnlock,
+            &D3D11VideoEnhancer::vlcDisplay,
+            &_videoEnhancer
+        });
+    } else {
+        _engine.setVideoCallbacks({});
+        _videoEnhancer.shutdown();
+    }
+
+    // Rebuild libVLC media player cleanly to reset its internal vout pipeline (vmem <-> direct3d11)
+    _rebuilding = true;
+    _rebuildGen = _playGeneration;
+    _rebuildItem = resumeItem;
+    _rebuildPosMs = resumePosMs;
+    _rebuildRestart = restartInfo;
+
+    auto opts = PlayerService::videoFilterOptions(kTransforms[_effects.transformIndex].type, _effects.sharpen, _effects.sharpenSigma);
+    HWND hwnd = _hwnd;
+    std::thread([this, opts = std::move(opts), hwnd] {
+        auto fut = _engine.rebuildAsync(opts);
+        bool ok = fut.get();
+        PostMessageW(hwnd, WM_APP_REBUILD_DONE, ok ? 1 : 0, 0);
+    }).detach();
+
+    if (!resumeItem && showFeedback) {
+        showOsd(osd);
+    }
+    pushControlBarState();
+}
+
+void MainWindow::setVideoEnhanceStrength(float strength) {
+    _enhanceParams.strength = VideoEnhanceParams::clampStrength(strength);
+    _settings.current().videoEnhanceStrength = _enhanceParams.strength;
+    _settings.save();
+    if (_enhanceParams.preset != VideoEnhancePreset::Off) {
+        _videoEnhancer.setParams(_enhanceParams);
+    }
+    int pct = static_cast<int>(std::lround(_enhanceParams.strength * 100.0f));
+    showOsd(L"Enhance Strength: " + std::to_wstring(pct) + L"%");
+}
+
+void MainWindow::toggleVideoEnhanceCompare() {
+    if (_enhanceParams.preset == VideoEnhancePreset::Off) {
+        _enhanceParams.splitCompare = true;
+        setVideoEnhancePreset(VideoEnhancePreset::Clarity, false);
+        showOsd(L"Enhance: Clarity  |  Split Compare: Before (Left) / After (Right)");
+        return;
+    }
+    _enhanceParams.splitCompare = !_enhanceParams.splitCompare;
+    _videoEnhancer.setParams(_enhanceParams);
+    showOsd(_enhanceParams.splitCompare
+        ? L"Split Compare: Before (Left) / After (Right)"
+        : L"Split Compare: Off");
+}
+
+void MainWindow::showEnhanceMenuAtCursor() {
+    if (!_dynEnhance) return;
+    populateDynamicSubmenu(_dynEnhance);
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(_hwnd);
+    TrackPopupMenu(_dynEnhance, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, _hwnd, nullptr);
+}
+
 void MainWindow::updateWindowTitle() {
     std::wstring wt = _isIdle ? L"Reel Player" : (_title + L" - Reel Player");
     SetWindowTextW(_hwnd, wt.c_str());
@@ -2483,7 +2659,7 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
             if (hm == _dynTitle || hm == _dynChapter || hm == _dynSpeed ||
                 hm == _dynAudioTrack || hm == _dynAudioDevice || hm == _dynStereo ||
                 hm == _dynVideoTrack || hm == _dynZoom || hm == _dynAspect ||
-                hm == _dynCrop || hm == _dynDeint || hm == _dynSubTrack) {
+                hm == _dynCrop || hm == _dynDeint || hm == _dynEnhance || hm == _dynSubTrack) {
                 populateDynamicSubmenu(hm);
             } else {
                 refreshMenuStates();
@@ -2527,6 +2703,15 @@ LRESULT MainWindow::handleMainMsg(UINT msg, WPARAM wp, LPARAM lp) {
             if (id >= ID_DYN_CROP_BASE && id < ID_DYN_DEINT_BASE) { setCrop(static_cast<int>(id - ID_DYN_CROP_BASE)); return 0; }
             if (id >= ID_DYN_DEINT_BASE && id < ID_DYN_SUBTRACK_BASE) { setDeinterlace(static_cast<int>(id - ID_DYN_DEINT_BASE)); return 0; }
             if (id >= ID_DYN_SUBTRACK_BASE && id < ID_DYN_SUBTRACK_BASE + 200) { _engine.setSubtitleTrack(static_cast<int>(id - ID_DYN_SUBTRACK_BASE) - 1); return 0; }
+            if (id >= ID_DYN_ENHANCE_BASE && id <= ID_DYN_ENHANCE_BASE + static_cast<UINT>(VideoEnhancePreset::MaxDetail)) {
+                setVideoEnhancePreset(static_cast<VideoEnhancePreset>(id - ID_DYN_ENHANCE_BASE), true);
+                return 0;
+            }
+            if (id == ID_ENHANCE_COMPARE) { toggleVideoEnhanceCompare(); return 0; }
+            if (id == ID_ENHANCE_STR_25) { setVideoEnhanceStrength(0.25f); return 0; }
+            if (id == ID_ENHANCE_STR_50) { setVideoEnhanceStrength(0.50f); return 0; }
+            if (id == ID_ENHANCE_STR_75) { setVideoEnhanceStrength(0.75f); return 0; }
+            if (id == ID_ENHANCE_STR_100) { setVideoEnhanceStrength(1.00f); return 0; }
 
             switch (id) {
                 case ID_OPEN_FILE: runAction("OpenFile"); break;
